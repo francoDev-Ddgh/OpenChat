@@ -153,14 +153,28 @@ class MainActivity : ComponentActivity() {
                 typography = AppTypography,
                 colorScheme = if (isSystemInDarkTheme()) DarkColors else LightColors
             ) {
-                OpenChatScreen()
+                OpenChatApp()
             }
         }
     }
 }
 
 @Composable
-fun OpenChatScreen() {
+fun OpenChatApp() {
+    var showSettings by remember { mutableStateOf(false) }
+    val focus = LocalFocusManager.current
+    // El chat sigue compuesto debajo para no perder las conversaciones
+    Box(modifier = Modifier.fillMaxSize()) {
+        OpenChatScreen(onSettings = {
+            focus.clearFocus()
+            showSettings = true
+        })
+        if (showSettings) SettingsFlow(onClose = { showSettings = false })
+    }
+}
+
+@Composable
+fun OpenChatScreen(onSettings: () -> Unit) {
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
     val drawerState = rememberDrawerState(DrawerValue.Closed)
@@ -237,7 +251,7 @@ fun OpenChatScreen() {
                 onOrder = { oldestFirst = !oldestFirst },
                 onSelect = { openChat(it) },
                 onNewChat = { openChat(null) },
-                onSettings = { }
+                onSettings = onSettings
             )
         }
     ) {
