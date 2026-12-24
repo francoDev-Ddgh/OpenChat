@@ -61,7 +61,8 @@ fun SettingsFlow(onClose: () -> Unit) {
         }
     } else {
         SettingsPage(title = current.title, onBack = { section = null }) {
-            ComingSoon(current.icon)
+            if (current == SettingsSection.Providers) ProvidersScreen()
+            else ComingSoon(current.icon)
         }
     }
 }
