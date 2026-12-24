@@ -199,6 +199,62 @@ internal class OpenChatDb private constructor(context: Context) :
         }
     }
 
+    /**
+     * Editar un mensaje del usuario borra de verdad el contexto posterior:
+     * en una transacción se cambia su texto y se eliminan todos los mensajes
+     * siguientes del chat. Los adjuntos del mensaje editado se conservan.
+     */
+    fun editUserMessage(chatId: Long, messageId: Long, newText: String) {
+        writableDatabase.beginTransaction()
+        try {
+            writableDatabase.update(
+                "messages", ContentValues().apply { put("text", newText) },
+                "id=? AND chat_id=? AND role='user'",
+                arrayOf(messageId.toString(), chatId.toString())
+            )
+            writableDatabase.delete(
+                "messages", "chat_id=? AND id>?",
+                arrayOf(chatId.toString(), messageId.toString())
+            )
+            writableDatabase.update(
+                "chats",
+                ContentValues().apply { put("updated_at", System.currentTimeMillis()) },
+                "id=?", arrayOf(chatId.toString())
+            )
+            writableDatabase.setTransactionSuccessful()
+        } finally {
+            writableDatabase.endTransaction()
+        }
+    }
+
+    /**
+     * Sustituye una respuesta del asistente por otra en una transacción
+     * (borra la anterior e inserta la nueva). Se llama solo tras recibir
+     * la respuesta nueva, así un fallo de red no pierde la anterior.
+     */
+    fun replaceAssistantMessage(chatId: Long, oldId: Long, newText: String): Long {
+        writableDatabase.beginTransaction()
+        try {
+            writableDatabase.delete(
+                "messages", "id=? AND chat_id=? AND role='assistant'",
+                arrayOf(oldId.toString(), chatId.toString())
+            )
+            val now = System.currentTimeMillis()
+            val id = writableDatabase.insert("messages", null, ContentValues().apply {
+                put("chat_id", chatId); put("role", "assistant"); put("text", newText)
+                put("attachments", "[]"); put("created_at", now)
+            })
+            writableDatabase.update(
+                "chats", ContentValues().apply { put("updated_at", now) },
+                "id=?", arrayOf(chatId.toString())
+            )
+            writableDatabase.setTransactionSuccessful()
+            return id
+        } finally {
+            writableDatabase.endTransaction()
+        }
+    }
+
     private fun attachmentsToJson(list: List<StoredAttachment>): JSONArray =
         JSONArray().apply {
             list.forEach {

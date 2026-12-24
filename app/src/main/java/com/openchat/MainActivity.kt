@@ -3,6 +3,8 @@
 package com.openchat
 
 import androidx.compose.ui.draw.alpha
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -14,17 +16,22 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.outlined.Photo
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.window.Popup
@@ -65,10 +72,12 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Settings
@@ -230,6 +239,9 @@ fun OpenChatScreen(onSettings: () -> Unit) {
     var hidden by remember { mutableStateOf(false) }
     var oldestFirst by remember { mutableStateOf(false) }
     var sending by remember { mutableStateOf(false) }
+    var selectingId by remember { mutableStateOf<Long?>(null) }
+    var editing by remember { mutableStateOf<Message?>(null) }
+    var editText by remember { mutableStateOf("") }
 
     var inputText by remember { mutableStateOf("") }
     val attachments = remember { mutableStateListOf<Attachment>() }
@@ -260,6 +272,7 @@ fun OpenChatScreen(onSettings: () -> Unit) {
         currentId = id
         hidden = false
         hiddenId = null
+        selectingId = null
         loadMessages(id)
         inputText = ""
         attachments.clear()
@@ -267,11 +280,8 @@ fun OpenChatScreen(onSettings: () -> Unit) {
         scope.launch { drawerState.close() }
     }
 
-    fun send() {
-        val text = inputText.trim()
-        if ((text.isEmpty() && attachments.isEmpty()) || sending) return
-        val sentFiles = attachments.toList()
-
+    /** Modelo/proveedor elegidos en el selector; avisa y devuelve null si no hay. */
+    fun resolveModel(): Pair<ModelChoice, Custom>? {
         val choice = addedModels(context).find { it.label == model }
         val provider = choice?.let { c -> loadCustom(context).firstOrNull { it.id == c.providerId } }
         if (choice == null || provider == null || provider.key.isBlank()) {
@@ -280,33 +290,24 @@ fun OpenChatScreen(onSettings: () -> Unit) {
                 "Elige un modelo de un proveedor con clave configurada",
                 Toast.LENGTH_SHORT
             ).show()
-            return
+            return null
         }
+        return choice to provider
+    }
 
+    /**
+     * Pide una respuesta con el historial actual (las APIs son sin estado:
+     * el contexto es exactamente esta lista). Si [replaceAssistantId] no es
+     * nulo, esa respuesta se excluye del historial y solo se sustituye en la
+     * DB cuando la nueva llega bien; si falla, la anterior queda intacta.
+     */
+    fun launchRequest(chatId: Long, choice: ModelChoice, provider: Custom, replaceAssistantId: Long? = null) {
+        sending = true
         scope.launch {
             sending = true
             try {
-                val chatId = when {
-                    hidden -> hiddenId ?: db.getOrCreateHiddenChat().also { hiddenId = it }
-                    currentId != null -> currentId!!
-                    else -> {
-                        val title = text.ifEmpty { sentFiles.first().name }.take(60)
-                        db.createChat(title, hidden = false).also { currentId = it }
-                    }
-                }
-                val stored = sentFiles.map { StoredAttachment(it.name, it.mime, it.data) }
-                val userId = db.insertMessage(chatId, "user", text, stored)
-                currentMessages.add(Message(text, sentFiles, "user", userId))
-                inputText = ""
-                attachments.clear()
-                resetSearch()
-                refreshChats()
-                if (currentMessages.isNotEmpty()) {
-                    listState.animateScrollToItem(currentMessages.lastIndex)
-                }
-
                 val history = currentMessages
-                    .filter { !it.transient }
+                    .filter { !it.transient && it.id != replaceAssistantId }
                     .map { msg ->
                         ChatPayloadMessage(
                             msg.role, msg.text,
@@ -316,8 +317,16 @@ fun OpenChatScreen(onSettings: () -> Unit) {
                 val answer = withContext(Dispatchers.IO) {
                     chatCompletion(provider, choice.model.id, history)
                 }
-                val assistantId = db.insertMessage(chatId, "assistant", answer, emptyList())
-                currentMessages.add(Message(answer, emptyList(), "assistant", assistantId))
+                if (replaceAssistantId != null) {
+                    val newId = db.replaceAssistantMessage(chatId, replaceAssistantId, answer)
+                    val index = currentMessages.indexOfFirst { it.id == replaceAssistantId }
+                    if (index >= 0) {
+                        currentMessages[index] = Message(answer, emptyList(), "assistant", newId)
+                    }
+                } else {
+                    val assistantId = db.insertMessage(chatId, "assistant", answer, emptyList())
+                    currentMessages.add(Message(answer, emptyList(), "assistant", assistantId))
+                }
                 refreshChats()
             } catch (e: Exception) {
                 currentMessages.add(
@@ -334,6 +343,71 @@ fun OpenChatScreen(onSettings: () -> Unit) {
             }
         }
     }
+
+    fun send() {
+        val text = inputText.trim()
+        if ((text.isEmpty() && attachments.isEmpty()) || sending) return
+        val sentFiles = attachments.toList()
+        val (choice, provider) = resolveModel() ?: return
+
+        scope.launch {
+            val chatId = when {
+                hidden -> hiddenId ?: db.getOrCreateHiddenChat().also { hiddenId = it }
+                currentId != null -> currentId!!
+                else -> {
+                    val title = text.ifEmpty { sentFiles.first().name }.take(60)
+                    db.createChat(title, hidden = false).also { currentId = it }
+                }
+            }
+            val stored = sentFiles.map { StoredAttachment(it.name, it.mime, it.data) }
+            val userId = db.insertMessage(chatId, "user", text, stored)
+            currentMessages.add(Message(text, sentFiles, "user", userId))
+            inputText = ""
+            attachments.clear()
+            resetSearch()
+            refreshChats()
+            launchRequest(chatId, choice, provider)
+        }
+    }
+
+    /**
+     * Edita un mensaje del usuario: cambia su texto en la DB, borra todo el
+     * contexto posterior (mensajes con id mayor) y pide una respuesta nueva
+     * con el historial truncado. Los adjuntos del mensaje se conservan.
+     */
+    fun confirmEdit() {
+        val target = editing ?: return
+        val newText = editText.trim()
+        if (newText.isEmpty() || sending) return
+        val chatId = if (hidden) hiddenId else currentId
+        if (chatId == null) {
+            editing = null
+            return
+        }
+        val (choice, provider) = resolveModel() ?: return
+        db.editUserMessage(chatId, target.id, newText)
+        loadMessages(chatId)
+        editing = null
+        resetSearch()
+        refreshChats()
+        launchRequest(chatId, choice, provider)
+    }
+
+    /** Regenera la última respuesta real del asistente (ver launchRequest). */
+    fun regenerate() {
+        if (sending) return
+        val chatId: Long = if (hidden) hiddenId ?: return else currentId ?: return
+        val lastReal = currentMessages.lastOrNull { !it.transient } ?: return
+        if (lastReal.role != "assistant") return
+        val (choice, provider) = resolveModel() ?: return
+        currentMessages.removeAll { it.transient }
+        launchRequest(chatId, choice, provider, replaceAssistantId = lastReal.id)
+    }
+
+    // Solo se puede regenerar si la ultima respuesta real es del asistente.
+    val lastRealOverall = messages.lastOrNull { !it.transient }
+    val lastAssistantId = if (sending || lastRealOverall?.role != "assistant") null
+    else lastRealOverall.id
 
     val visibleMessages = if (showSearch && searchText.isNotBlank()) {
         messages.filter { it.text.contains(searchText, ignoreCase = true) }
@@ -449,12 +523,61 @@ fun OpenChatScreen(onSettings: () -> Unit) {
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                             modifier = Modifier.fillMaxSize()
                         ) {
-                            items(visibleMessages) { MessageBubble(it) }
+                            items(visibleMessages) { msg ->
+                                MessageBubble(
+                                    msg,
+                                    onEditUser = {
+                                        if (!sending) {
+                                            editing = msg
+                                            editText = msg.text
+                                        }
+                                    },
+                                    onRegenerate = if (msg.id != 0L && msg.id == lastAssistantId) {
+                                        { regenerate() }
+                                    } else null,
+                                    selecting = selectingId == msg.id && msg.id != 0L,
+                                    onSelectingChange = { on ->
+                                        selectingId = if (on) msg.id else null
+                                    }
+                                )
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    if (editing != null) {
+        AlertDialog(
+            onDismissRequest = { editing = null },
+            title = { Text("Editar mensaje") },
+            text = {
+                Column {
+                    Text(
+                        "Se borrará el contexto posterior a este mensaje y se enviará de nuevo.",
+                        fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = editText,
+                        onValueChange = { editText = it },
+                        minLines = 3,
+                        maxLines = 8,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = editText.isNotBlank() && !sending,
+                    onClick = { confirmEdit() }
+                ) { Text("Guardar y reenviar") }
+            },
+            dismissButton = {
+                TextButton(onClick = { editing = null }) { Text("Cancelar") }
+            }
+        )
     }
 }
 
@@ -633,8 +756,23 @@ private fun AssistantMarkdown(content: String) {
 }
 
 @Composable
-private fun MessageBubble(message: Message) {
+private fun MessageBubble(
+    message: Message,
+    onEditUser: () -> Unit = {},
+    onRegenerate: (() -> Unit)? = null,
+    selecting: Boolean = false,
+    onSelectingChange: (Boolean) -> Unit = {}
+) {
     val mine = message.role != "assistant"
+    val context = LocalContext.current
+    var menuOpen by remember { mutableStateOf(false) }
+    var menuPoint by remember { mutableStateOf(Offset.Zero) }
+
+    fun copyMessage() {
+        val clip = ClipData.newPlainText("Mensaje", message.text)
+        context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+        Toast.makeText(context, "Mensaje copiado", Toast.LENGTH_SHORT).show()
+    }
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = if (mine) Alignment.End else Alignment.Start,
@@ -656,21 +794,133 @@ private fun MessageBubble(message: Message) {
                     color = Accent,
                     modifier = Modifier.widthIn(max = 320.dp)
                 ) {
-                    Text(
-                        text = message.text,
-                        color = Color.White,
-                        fontSize = 16.sp,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
-                    )
+                    Box(
+                        modifier = Modifier.pointerInput(message.id) {
+                            detectTapGestures(onLongPress = { offset ->
+                                menuPoint = offset
+                                menuOpen = true
+                            })
+                        }
+                    ) {
+                        Text(
+                            text = message.text,
+                            color = Color.White,
+                            fontSize = 16.sp,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                        )
+                        if (menuOpen) {
+                            MessageActionPopup(menuPoint, onDismiss = { menuOpen = false }) {
+                                MenuRow("Editar", icon = Icons.Outlined.Edit, onClick = {
+                                    menuOpen = false
+                                    onEditUser()
+                                })
+                                MenuRow("Copiar todo el mensaje", icon = Icons.Filled.ContentCopy, onClick = {
+                                    menuOpen = false
+                                    copyMessage()
+                                })
+                            }
+                        }
+                    }
                 }
             } else {
                 // Respuestas de la IA: sin burbuja, fondo ni bordes; el Markdown
                 // va directo sobre el fondo principal a todo el ancho disponible
                 // (codigo y tablas mantienen su desplazamiento horizontal interno).
-                Box(modifier = Modifier.fillMaxWidth()) {
-                    AssistantMarkdown(message.text)
+                Box(
+                    modifier = Modifier.fillMaxWidth().then(
+                        if (selecting) Modifier else Modifier.pointerInput(message.id) {
+                            detectTapGestures(onLongPress = { offset ->
+                                menuPoint = offset
+                                menuOpen = true
+                            })
+                        }
+                    )
+                ) {
+                    if (selecting) {
+                        SelectionContainer {
+                            AssistantMarkdown(message.text)
+                        }
+                    } else {
+                        AssistantMarkdown(message.text)
+                    }
+                    if (menuOpen) {
+                        MessageActionPopup(menuPoint, onDismiss = { menuOpen = false }) {
+                            if (onRegenerate != null) {
+                                MenuRow("Regenerar respuesta", icon = Icons.Filled.Refresh, onClick = {
+                                    menuOpen = false
+                                    onRegenerate.invoke()
+                                })
+                            }
+                            MenuRow("Seleccionar texto", icon = Icons.Filled.SelectAll, onClick = {
+                                menuOpen = false
+                                onSelectingChange(true)
+                            })
+                            MenuRow("Copiar todo el mensaje", icon = Icons.Filled.ContentCopy, onClick = {
+                                menuOpen = false
+                                copyMessage()
+                            })
+                        }
+                    }
                 }
             }
+        }
+        if (!mine && selecting) {
+            TextButton(
+                onClick = { onSelectingChange(false) },
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+            ) {
+                Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Listo", fontSize = 12.sp)
+            }
+        }
+    }
+}
+
+/** Posiciona el popup en el punto exacto de la pulsacion, sin salirse de la ventana. */
+private class AtPointProvider(private val point: Offset) : PopupPositionProvider {
+    override fun calculatePosition(
+        anchorBounds: IntRect,
+        windowSize: IntSize,
+        layoutDirection: LayoutDirection,
+        popupContentSize: IntSize
+    ): IntOffset {
+        val x = (anchorBounds.left + point.x.toInt())
+            .coerceIn(0, (windowSize.width - popupContentSize.width).coerceAtLeast(0))
+        val yBelow = anchorBounds.top + point.y.toInt()
+        val y = if (yBelow + popupContentSize.height <= windowSize.height) yBelow
+        else (yBelow - popupContentSize.height).coerceAtLeast(0)
+        return IntOffset(
+            x,
+            y.coerceIn(0, (windowSize.height - popupContentSize.height).coerceAtLeast(0))
+        )
+    }
+}
+
+/** Ventanita emergente de acciones de un mensaje, con el estilo de los menus actuales. */
+@Composable
+private fun MessageActionPopup(
+    point: Offset,
+    onDismiss: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val provider = remember(point) { AtPointProvider(point) }
+    Popup(
+        popupPositionProvider = provider,
+        onDismissRequest = onDismiss,
+        properties = PopupProperties(focusable = true)
+    ) {
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(26.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f)),
+            shadowElevation = 12.dp,
+            modifier = Modifier.width(240.dp).padding(6.dp)
+        ) {
+            Column(
+                modifier = Modifier.padding(8.dp),
+                content = content
+            )
         }
     }
 }
