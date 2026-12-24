@@ -2,7 +2,32 @@
 
 package com.openchat
 
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.outlined.Photo
+import androidx.compose.material.icons.outlined.PhotoCamera
+import androidx.compose.material.icons.outlined.UploadFile
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.window.PopupProperties
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -16,14 +41,11 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.VisibilityOff
@@ -42,7 +64,6 @@ import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontVariation
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -70,10 +91,14 @@ private val DarkColors = darkColorScheme(
     onSurfaceVariant = Color(0xFF9A9A9A)
 )
 
+private class Attachment(val name: String, val image: ImageBitmap?)
+
+private class Message(val text: String, val files: List<Attachment>)
+
 private class Chat(
     val id: Int,
     val title: String,
-    val messages: SnapshotStateList<String> = mutableStateListOf()
+    val messages: SnapshotStateList<Message> = mutableStateListOf()
 )
 
 private fun slab(weight: FontWeight) = Font(
@@ -122,17 +147,20 @@ fun OpenChatScreen() {
     val listState = rememberLazyListState()
 
     val chats = remember { mutableStateListOf<Chat>() }
-    val hiddenMessages = remember { mutableStateListOf<String>() }
+    val hiddenMessages = remember { mutableStateListOf<Message>() }
     var currentId by remember { mutableStateOf<Int?>(null) }
     var nextId by remember { mutableStateOf(1) }
     var hidden by remember { mutableStateOf(false) }
     var oldestFirst by remember { mutableStateOf(false) }
 
     var inputText by remember { mutableStateOf("") }
+    val attachments = remember { mutableStateListOf<Attachment>() }
+    var model by remember { mutableStateOf("OpenChat 1") }
+    var effort by remember { mutableStateOf("Medio") }
     var showSearch by remember { mutableStateOf(false) }
     var searchText by remember { mutableStateOf("") }
 
-    val messages: List<String> = if (hidden) {
+    val messages: List<Message> = if (hidden) {
         hiddenMessages
     } else {
         chats.firstOrNull { it.id == currentId }?.messages ?: emptyList()
@@ -148,30 +176,34 @@ fun OpenChatScreen() {
         hidden = false
         hiddenMessages.clear()
         inputText = ""
+        attachments.clear()
         resetSearch()
         scope.launch { drawerState.close() }
     }
 
     fun send() {
         val text = inputText.trim()
-        if (text.isEmpty()) return
+        if (text.isEmpty() && attachments.isEmpty()) return
+        val message = Message(text, attachments.toList())
+        val title = text.ifEmpty { message.files.first().name }.take(60)
         val target = if (hidden) {
             hiddenMessages
         } else {
-            chats.firstOrNull { it.id == currentId }?.messages ?: Chat(nextId, text).also {
+            chats.firstOrNull { it.id == currentId }?.messages ?: Chat(nextId, title).also {
                 chats.add(it)
                 currentId = it.id
                 nextId++
             }.messages
         }
-        target.add(text)
+        target.add(message)
         inputText = ""
+        attachments.clear()
         resetSearch()
         scope.launch { listState.animateScrollToItem(target.lastIndex) }
     }
 
     val visibleMessages = if (showSearch && searchText.isNotBlank()) {
-        messages.filter { it.contains(searchText, ignoreCase = true) }
+        messages.filter { it.text.contains(searchText, ignoreCase = true) }
     } else {
         messages.toList()
     }
@@ -216,6 +248,7 @@ fun OpenChatScreen() {
                         IconButton(onClick = {
                             hidden = !hidden
                             hiddenMessages.clear()
+                            attachments.clear()
                             resetSearch()
                         }) {
                             Icon(
@@ -231,8 +264,12 @@ fun OpenChatScreen() {
                 InputBar(
                     text = inputText,
                     onTextChange = { inputText = it },
-                    onSend = { send() },
-                    onAttach = { }
+                    attachments = attachments,
+                    model = model,
+                    onModel = { model = it },
+                    effort = effort,
+                    onEffort = { effort = it },
+                    onSend = { send() }
                 )
             }
         ) { padding ->
@@ -380,33 +417,142 @@ private fun SidePanel(
 }
 
 @Composable
-fun MessageBubble(text: String) {
-    Row(
+private fun MessageBubble(message: Message) {
+    Column(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.End
+        horizontalAlignment = Alignment.End,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Surface(
-            shape = RoundedCornerShape(20.dp, 20.dp, 4.dp, 20.dp),
-            color = Accent,
-            modifier = Modifier.widthIn(max = 300.dp)
-        ) {
-            Text(
-                text = text,
-                color = Color.White,
-                fontSize = 16.sp,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
-            )
+        if (message.files.isNotEmpty()) {
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                message.files.forEach { AttachmentTile(it, onRemove = null) }
+            }
+        }
+        if (message.text.isNotEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(20.dp, 20.dp, 4.dp, 20.dp),
+                color = Accent,
+                modifier = Modifier.widthIn(max = 300.dp)
+            ) {
+                Text(
+                    text = message.text,
+                    color = Color.White,
+                    fontSize = 16.sp,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                )
+            }
         }
     }
 }
 
 @Composable
-fun InputBar(
+private fun AttachmentTile(file: Attachment, onRemove: (() -> Unit)?) {
+    Box(
+        modifier = Modifier
+            .size(92.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(MaterialTheme.colorScheme.background)
+    ) {
+        if (file.image != null) {
+            Image(
+                bitmap = file.image,
+                contentDescription = file.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Text(
+                text = file.name,
+                fontSize = 12.sp,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(8.dp)
+            )
+        }
+        if (onRemove != null) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .background(Color.White)
+                    .clickable(onClick = onRemove)
+            ) {
+                Icon(
+                    Icons.Filled.Close,
+                    contentDescription = "Quitar",
+                    tint = Color.Black,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+    }
+}
+
+private fun loadAttachment(context: Context, uri: Uri): Attachment {
+    var name = "Archivo"
+    runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { if (it.moveToFirst()) name = it.getString(0) ?: name }
+    }
+    val image = runCatching {
+        if (context.contentResolver.getType(uri)?.startsWith("image/") != true) return@runCatching null
+        fun open() = context.contentResolver.openInputStream(uri)
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        open()?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 512) sample *= 2
+        val options = BitmapFactory.Options().apply { inSampleSize = sample }
+        open()?.use { BitmapFactory.decodeStream(it, null, options) }?.asImageBitmap()
+    }.getOrNull()
+    return Attachment(name, image)
+}
+
+@Composable
+private fun InputBar(
     text: String,
     onTextChange: (String) -> Unit,
-    onSend: () -> Unit,
-    onAttach: () -> Unit
+    attachments: SnapshotStateList<Attachment>,
+    model: String,
+    onModel: (String) -> Unit,
+    effort: String,
+    onEffort: (String) -> Unit,
+    onSend: () -> Unit
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var showAttach by remember { mutableStateOf(false) }
+    var showModels by remember { mutableStateOf(false) }
+
+    fun add(uris: List<Uri>) {
+        scope.launch {
+            val loaded = withContext(Dispatchers.IO) { uris.map { loadAttachment(context, it) } }
+            attachments.addAll(loaded)
+        }
+    }
+
+    val camera = rememberLauncherForActivityResult(
+        ActivityResultContracts.TakePicturePreview()
+    ) { photo: Bitmap? ->
+        if (photo != null) attachments.add(Attachment("Foto", photo.asImageBitmap()))
+    }
+    val photos = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(10)
+    ) { add(it) }
+    val files = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { add(it) }
+
+    val canSend = text.isNotBlank() || attachments.isNotEmpty()
+    val chip = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+
     Surface(
         color = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(28.dp),
@@ -416,50 +562,166 @@ fun InputBar(
             .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
             .padding(horizontal = 16.dp, vertical = 12.dp)
     ) {
-        Row(
-            modifier = Modifier.padding(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(
-                onClick = onAttach,
-                modifier = Modifier
-                    .size(44.dp)
-                    .background(MaterialTheme.colorScheme.background, CircleShape)
-            ) {
-                Icon(Icons.Filled.Add, contentDescription = "Adjuntar")
+        Column(modifier = Modifier.padding(10.dp)) {
+            if (attachments.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .horizontalScroll(rememberScrollState())
+                        .padding(bottom = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    attachments.forEach { file ->
+                        AttachmentTile(file, onRemove = { attachments.remove(file) })
+                    }
+                }
             }
 
             BasicTextField(
                 value = text,
                 onValueChange = onTextChange,
-                textStyle = TextStyle(fontFamily = AppFont, fontSize = 16.sp, color = MaterialTheme.colorScheme.onSurface),
+                textStyle = TextStyle(
+                    fontFamily = AppFont,
+                    fontSize = 16.sp,
+                    color = MaterialTheme.colorScheme.onSurface
+                ),
                 cursorBrush = SolidColor(Accent),
-                maxLines = 4,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(onSend = { onSend() }),
+                maxLines = 9,
                 modifier = Modifier
-                    .weight(1f)
-                    .padding(horizontal = 8.dp),
+                    .fillMaxWidth()
+                    .padding(horizontal = 6.dp, vertical = 8.dp),
                 decorationBox = { innerTextField ->
-                    Box(contentAlignment = Alignment.CenterStart) {
+                    Box {
                         if (text.isEmpty()) {
-                            Text("Escribe un mensaje…", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 16.sp)
+                            Text(
+                                "Escribe un mensaje…",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontSize = 16.sp
+                            )
                         }
                         innerTextField()
                     }
                 }
             )
 
-            if (text.isNotBlank()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(top = 6.dp)
+            ) {
+                Box {
+                    IconButton(
+                        onClick = { showAttach = true },
+                        modifier = Modifier.size(42.dp).background(chip, CircleShape)
+                    ) {
+                        Icon(Icons.Filled.Add, contentDescription = "Adjuntar")
+                    }
+                    DropdownMenu(
+                        expanded = showAttach,
+                        onDismissRequest = { showAttach = false },
+                        shape = RoundedCornerShape(24.dp),
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        properties = PopupProperties(focusable = false),
+                        modifier = Modifier.width(230.dp)
+                    ) {
+                        AttachItem("Cámara", Icons.Outlined.PhotoCamera) {
+                            showAttach = false
+                            runCatching { camera.launch(null) }
+                        }
+                        AttachItem("Fotos", Icons.Outlined.Photo) {
+                            showAttach = false
+                            runCatching {
+                                photos.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            }
+                        }
+                        AttachItem("Archivos", Icons.Outlined.UploadFile) {
+                            showAttach = false
+                            runCatching { files.launch(arrayOf("*/*")) }
+                        }
+                    }
+                }
+
+                Box {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .height(42.dp)
+                            .clip(CircleShape)
+                            .background(chip)
+                            .clickable { showModels = true }
+                            .padding(horizontal = 16.dp)
+                    ) {
+                        Text(model, fontSize = 13.sp, maxLines = 1)
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            effort,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = showModels,
+                        onDismissRequest = { showModels = false },
+                        shape = RoundedCornerShape(24.dp),
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        properties = PopupProperties(focusable = false),
+                        modifier = Modifier.width(230.dp)
+                    ) {
+                        listOf("OpenChat 1", "OpenChat 1 Mini").forEach { option ->
+                            ChoiceItem(option, option == model) {
+                                onModel(option)
+                                showModels = false
+                            }
+                        }
+                        HorizontalDivider(Modifier.padding(horizontal = 16.dp))
+                        listOf("Bajo", "Medio", "Alto").forEach { option ->
+                            ChoiceItem(option, option == effort) {
+                                onEffort(option)
+                                showModels = false
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.weight(1f))
+
                 IconButton(
                     onClick = onSend,
+                    enabled = canSend,
                     modifier = Modifier
-                        .size(44.dp)
-                        .background(Accent, CircleShape)
+                        .size(42.dp)
+                        .background(
+                            MaterialTheme.colorScheme.onSurface.copy(alpha = if (canSend) 1f else 0.3f),
+                            CircleShape
+                        )
                 ) {
-                    Icon(Icons.Filled.Send, contentDescription = "Enviar", tint = Color.White)
+                    Icon(
+                        Icons.Filled.ArrowUpward,
+                        contentDescription = "Enviar",
+                        tint = MaterialTheme.colorScheme.surface
+                    )
                 }
             }
         }
     }
+}
+
+@Composable
+private fun AttachItem(label: String, icon: ImageVector, onClick: () -> Unit) {
+    DropdownMenuItem(
+        text = { Text(label) },
+        leadingIcon = { Icon(icon, contentDescription = null) },
+        onClick = onClick
+    )
+}
+
+@Composable
+private fun ChoiceItem(label: String, selected: Boolean, onClick: () -> Unit) {
+    DropdownMenuItem(
+        text = { Text(label) },
+        trailingIcon = { if (selected) Icon(Icons.Filled.Check, contentDescription = "Elegido") },
+        onClick = onClick
+    )
 }
