@@ -31,6 +31,7 @@ import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import android.graphics.ImageDecoder
 import android.os.Build
+import android.util.Base64
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import androidx.compose.animation.AnimatedVisibility
@@ -46,6 +47,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
+import java.io.ByteArrayOutputStream
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -112,15 +114,42 @@ private val DarkColors = darkColorScheme(
     onSurfaceVariant = Color(0xFF9A9A9A)
 )
 
-private class Attachment(val name: String, val image: ImageBitmap?)
+private class Attachment(
+    val name: String,
+    val image: ImageBitmap?,
+    val mime: String? = null,
+    /** JPEG de la miniatura en base64, para enviarlo a la API y guardarlo en la DB. */
+    val data: String? = null
+)
 
-private class Message(val text: String, val files: List<Attachment>)
+private class Message(
+    val text: String,
+    val files: List<Attachment>,
+    val role: String = "user",
+    val id: Long = 0,
+    /** Mensaje solo en pantalla (errores): no se guarda ni se envía a la API. */
+    val transient: Boolean = false
+)
 
 private class Chat(
-    val id: Int,
+    val id: Long,
     val title: String,
-    val messages: SnapshotStateList<Message> = mutableStateListOf()
+    val hidden: Boolean = false
 )
+
+/** Convierte un mensaje de la DB en mensaje de UI (decodifica las miniaturas). */
+private fun StoredMessage.toUi(): Message {
+    val files = attachments.map { a ->
+        val bitmap = a.data?.let { encoded ->
+            runCatching {
+                val bytes = Base64.decode(encoded, Base64.NO_WRAP)
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            }.getOrNull()
+        }
+        Attachment(a.name, bitmap?.asImageBitmap(), a.mime, a.data)
+    }
+    return Message(text, files, role, id)
+}
 
 private fun slab(weight: FontWeight) = Font(
     resId = R.font.roboto_slab,
@@ -181,24 +210,34 @@ fun OpenChatScreen(onSettings: () -> Unit) {
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val listState = rememberLazyListState()
 
-    val chats = remember { mutableStateListOf<Chat>() }
-    val hiddenMessages = remember { mutableStateListOf<Message>() }
-    var currentId by remember { mutableStateOf<Int?>(null) }
-    var nextId by remember { mutableStateOf(1) }
+    val context = LocalContext.current
+    val db = remember { OpenChatDb.get(context) }
+    var chats by remember { mutableStateOf(db.listChats(false).map { Chat(it.id, it.title, it.hidden) }) }
+    val currentMessages = remember { mutableStateListOf<Message>() }
+    var currentId by remember { mutableStateOf<Long?>(null) }
+    var hiddenId by remember { mutableStateOf<Long?>(null) }
     var hidden by remember { mutableStateOf(false) }
     var oldestFirst by remember { mutableStateOf(false) }
+    var sending by remember { mutableStateOf(false) }
 
     var inputText by remember { mutableStateOf("") }
     val attachments = remember { mutableStateListOf<Attachment>() }
-    var model by remember { mutableStateOf("OpenChat 1") }
+    var model by remember { mutableStateOf(addedModels(context).firstOrNull()?.label ?: "Sin modelo") }
     var effort by remember { mutableStateOf("Medio") }
     var showSearch by remember { mutableStateOf(false) }
     var searchText by remember { mutableStateOf("") }
 
-    val messages: List<Message> = if (hidden) {
-        hiddenMessages
-    } else {
-        chats.firstOrNull { it.id == currentId }?.messages ?: emptyList()
+    val messages: List<Message> = currentMessages
+
+    fun refreshChats() {
+        chats = db.listChats(false).map { Chat(it.id, it.title, it.hidden) }
+    }
+
+    fun loadMessages(chatId: Long?) {
+        currentMessages.clear()
+        if (chatId != null) {
+            db.listMessages(chatId).forEach { currentMessages.add(it.toUi()) }
+        }
     }
 
     fun resetSearch() {
@@ -206,10 +245,11 @@ fun OpenChatScreen(onSettings: () -> Unit) {
         searchText = ""
     }
 
-    fun openChat(id: Int?) {
+    fun openChat(id: Long?) {
         currentId = id
         hidden = false
-        hiddenMessages.clear()
+        hiddenId = null
+        loadMessages(id)
         inputText = ""
         attachments.clear()
         resetSearch()
@@ -218,23 +258,70 @@ fun OpenChatScreen(onSettings: () -> Unit) {
 
     fun send() {
         val text = inputText.trim()
-        if (text.isEmpty() && attachments.isEmpty()) return
-        val message = Message(text, attachments.toList())
-        val title = text.ifEmpty { message.files.first().name }.take(60)
-        val target = if (hidden) {
-            hiddenMessages
-        } else {
-            chats.firstOrNull { it.id == currentId }?.messages ?: Chat(nextId, title).also {
-                chats.add(it)
-                currentId = it.id
-                nextId++
-            }.messages
+        if ((text.isEmpty() && attachments.isEmpty()) || sending) return
+        val sentFiles = attachments.toList()
+
+        val choice = addedModels(context).find { it.label == model }
+        val provider = choice?.let { c -> loadCustom(context).firstOrNull { it.id == c.providerId } }
+        if (choice == null || provider == null || provider.key.isBlank()) {
+            Toast.makeText(
+                context,
+                "Elige un modelo de un proveedor con clave configurada",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
         }
-        target.add(message)
-        inputText = ""
-        attachments.clear()
-        resetSearch()
-        scope.launch { listState.animateScrollToItem(target.lastIndex) }
+
+        scope.launch {
+            sending = true
+            try {
+                val chatId = when {
+                    hidden -> hiddenId ?: db.getOrCreateHiddenChat().also { hiddenId = it }
+                    currentId != null -> currentId!!
+                    else -> {
+                        val title = text.ifEmpty { sentFiles.first().name }.take(60)
+                        db.createChat(title, hidden = false).also { currentId = it }
+                    }
+                }
+                val stored = sentFiles.map { StoredAttachment(it.name, it.mime, it.data) }
+                val userId = db.insertMessage(chatId, "user", text, stored)
+                currentMessages.add(Message(text, sentFiles, "user", userId))
+                inputText = ""
+                attachments.clear()
+                resetSearch()
+                refreshChats()
+                if (currentMessages.isNotEmpty()) {
+                    listState.animateScrollToItem(currentMessages.lastIndex)
+                }
+
+                val history = currentMessages
+                    .filter { !it.transient }
+                    .map { msg ->
+                        ChatPayloadMessage(
+                            msg.role, msg.text,
+                            msg.files.mapNotNull { it.data }
+                        )
+                    }
+                val answer = withContext(Dispatchers.IO) {
+                    chatCompletion(provider, choice.model.id, history)
+                }
+                val assistantId = db.insertMessage(chatId, "assistant", answer, emptyList())
+                currentMessages.add(Message(answer, emptyList(), "assistant", assistantId))
+                refreshChats()
+            } catch (e: Exception) {
+                currentMessages.add(
+                    Message(
+                        "Error al conectar con ${provider.name}: ${e.message ?: e.javaClass.simpleName}",
+                        emptyList(), "assistant", transient = true
+                    )
+                )
+            } finally {
+                sending = false
+                if (currentMessages.isNotEmpty()) {
+                    runCatching { listState.animateScrollToItem(currentMessages.lastIndex) }
+                }
+            }
+        }
     }
 
     val visibleMessages = if (showSearch && searchText.isNotBlank()) {
@@ -282,7 +369,12 @@ fun OpenChatScreen(onSettings: () -> Unit) {
                         }
                         IconButton(onClick = {
                             hidden = !hidden
-                            hiddenMessages.clear()
+                            if (hidden) {
+                                val hid = hiddenId ?: db.getOrCreateHiddenChat().also { hiddenId = it }
+                                loadMessages(hid)
+                            } else {
+                                loadMessages(currentId)
+                            }
                             attachments.clear()
                             resetSearch()
                         }) {
@@ -304,6 +396,8 @@ fun OpenChatScreen(onSettings: () -> Unit) {
                     onModel = { model = it },
                     effort = effort,
                     onEffort = { effort = it },
+                    sending = sending,
+                    onOpenSettings = onSettings,
                     onSend = { send() }
                 )
             }
@@ -356,9 +450,9 @@ fun OpenChatScreen(onSettings: () -> Unit) {
 @Composable
 private fun SidePanel(
     chats: List<Chat>,
-    selectedId: Int?,
+    selectedId: Long?,
     onOrder: () -> Unit,
-    onSelect: (Int) -> Unit,
+    onSelect: (Long) -> Unit,
     onNewChat: () -> Unit,
     onSettings: () -> Unit
 ) {
@@ -453,9 +547,10 @@ private fun SidePanel(
 
 @Composable
 private fun MessageBubble(message: Message) {
+    val mine = message.role != "assistant"
     Column(
         modifier = Modifier.fillMaxWidth(),
-        horizontalAlignment = Alignment.End,
+        horizontalAlignment = if (mine) Alignment.End else Alignment.Start,
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         if (message.files.isNotEmpty()) {
@@ -468,13 +563,14 @@ private fun MessageBubble(message: Message) {
         }
         if (message.text.isNotEmpty()) {
             Surface(
-                shape = RoundedCornerShape(20.dp, 20.dp, 4.dp, 20.dp),
-                color = Accent,
-                modifier = Modifier.widthIn(max = 300.dp)
+                shape = if (mine) RoundedCornerShape(20.dp, 20.dp, 4.dp, 20.dp)
+                else RoundedCornerShape(20.dp, 20.dp, 20.dp, 4.dp),
+                color = if (mine) Accent else MaterialTheme.colorScheme.surface,
+                modifier = Modifier.widthIn(max = 320.dp)
             ) {
                 Text(
                     text = message.text,
-                    color = Color.White,
+                    color = if (mine) Color.White else MaterialTheme.colorScheme.onSurface,
                     fontSize = 16.sp,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
                 )
@@ -537,11 +633,19 @@ private fun loadAttachment(context: Context, uri: Uri): Attachment {
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
             ?.use { if (it.moveToFirst()) name = it.getString(0) ?: name }
     }
-    val image = runCatching {
-        if (context.contentResolver.getType(uri)?.startsWith("image/") != true) return@runCatching null
-        decodeThumbnail(context, uri)?.asImageBitmap()
+    val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+    val bitmap = runCatching {
+        if (mime?.startsWith("image/") != true) return@runCatching null
+        decodeThumbnail(context, uri)
     }.getOrNull()
-    return Attachment(name, image)
+    val data = bitmap?.let { bmp ->
+        runCatching {
+            val stream = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, 85, stream)
+            Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP)
+        }.getOrNull()
+    }
+    return Attachment(name, bitmap?.asImageBitmap(), mime, data)
 }
 
 private fun decodeThumbnail(context: Context, uri: Uri): Bitmap? {
@@ -667,6 +771,8 @@ private fun InputBar(
     onModel: (String) -> Unit,
     effort: String,
     onEffort: (String) -> Unit,
+    sending: Boolean = false,
+    onOpenSettings: () -> Unit = {},
     onSend: () -> Unit
 ) {
     val context = LocalContext.current
@@ -709,7 +815,7 @@ private fun InputBar(
         }
     }
 
-    val canSend = text.isNotBlank() || attachments.isNotEmpty()
+    val canSend = (text.isNotBlank() || attachments.isNotEmpty()) && !sending
     val chip = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
 
     Box(modifier = Modifier.fillMaxWidth()) {
@@ -812,11 +918,19 @@ private fun InputBar(
                                 CircleShape
                             )
                     ) {
-                        Icon(
-                            Icons.Filled.ArrowUpward,
-                            contentDescription = "Enviar",
-                            tint = MaterialTheme.colorScheme.surface
-                        )
+                        if (sending) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(22.dp),
+                                color = MaterialTheme.colorScheme.surface,
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            Icon(
+                                Icons.Filled.ArrowUpward,
+                                contentDescription = "Enviar",
+                                tint = MaterialTheme.colorScheme.surface
+                            )
+                        }
                     }
                 }
             }
@@ -857,14 +971,15 @@ private fun InputBar(
 
         if (showModels) {
             MenuCard(width = 270, onDismiss = { showModels = false }) {
-                listOf(
-                    "OpenChat 1" to "Respuestas completas",
-                    "OpenChat 1 Mini" to "Más rápido"
-                ).forEach { (name, detail) ->
-                    MenuRow(name, subtitle = detail, selected = name == model, onClick = {
-                        onModel(name)
-                        showModels = false
-                    })
+                if (added.isEmpty()) {
+                    MenuRow(
+                        "Sin modelos configurados",
+                        subtitle = "Agrega un proveedor y sus modelos",
+                        onClick = {
+                            showModels = false
+                            onOpenSettings()
+                        }
+                    )
                 }
                 Column(Modifier.heightIn(max = 220.dp).verticalScroll(rememberScrollState())) {
                     added.forEach { choice ->

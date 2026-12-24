@@ -3,6 +3,7 @@
 package com.openchat
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -45,17 +46,22 @@ fun SettingsFlow(onClose: () -> Unit) {
 
     if (current == null) {
         SettingsPage(title = "Ajustes", onBack = onClose) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .padding(16.dp)
-                    .clip(RoundedCornerShape(26.dp))
-                    .background(MaterialTheme.colorScheme.surface)
-                    .padding(8.dp)
+            // Misma superficie que el selector de modelos: 26dp, borde 1dp, sombra 12dp
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(26.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f)),
+                shadowElevation = 12.dp,
+                modifier = Modifier.fillMaxWidth().padding(16.dp)
             ) {
-                SettingsSection.entries.forEach { item ->
-                    SettingsRow(item) { section = item }
+                Column(
+                    modifier = Modifier
+                        .verticalScroll(rememberScrollState())
+                        .padding(8.dp)
+                ) {
+                    SettingsSection.entries.forEach { item ->
+                        SettingsRow(item) { section = item }
+                    }
                 }
             }
         }
@@ -102,7 +108,7 @@ private fun SettingsRow(item: SettingsSection, onClick: () -> Unit) {
             .fillMaxWidth()
             .clip(RoundedCornerShape(18.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 12.dp)
+            .padding(horizontal = 12.dp, vertical = 9.dp)
     ) {
         IconCircle(item.icon, 40)
         Spacer(Modifier.width(14.dp))

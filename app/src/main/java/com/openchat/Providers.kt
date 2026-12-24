@@ -7,7 +7,10 @@ import android.os.PersistableBundle
 import android.widget.Toast
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Search
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -69,7 +72,7 @@ private val providers = listOf(
     Provider("DeepSeek Chat", "D", "logo_deepseek", ApiKind.OpenAi, "https://api.deepseek.com/v1")
 )
 
-private enum class ApiKind(val title: String, val path: String) {
+internal enum class ApiKind(val title: String, val path: String) {
     OpenAi("Compatible con OpenAI", "/chat/completions"),
     Anthropic("Compatible con Anthropic", "/messages"),
     Responses("OpenAI Responses", "/responses")
@@ -84,19 +87,22 @@ internal data class Model(
     val tools: Boolean = false
 )
 
-internal data class ModelChoice(val label: String, val provider: String, val model: Model)
+internal data class ModelChoice(
+    val label: String, val provider: String, val model: Model, val providerId: String = ""
+)
 
 /** Modelos que el usuario agregó a sus proveedores, para el selector del chat. */
 internal fun addedModels(context: Context): List<ModelChoice> {
-    val all = loadCustom(context).flatMap { p -> p.models.map { p.name to it } }
+    val all = loadCustom(context).flatMap { p -> p.models.map { p to it } }
     val names = all.map { it.second.alias.ifBlank { it.second.id } }
-    return all.mapIndexed { i, (provider, m) ->
+    return all.mapIndexed { i, (p, m) ->
         val name = names[i]
-        ModelChoice(if (names.count { it == name } > 1) "$name ($provider)" else name, provider, m)
+        val label = if (names.count { it == name } > 1) "$name (${p.name})" else name
+        ModelChoice(label, p.name, m, p.id)
     }
 }
 
-private data class Custom(
+internal data class Custom(
     val id: String,
     val kind: ApiKind,
     val name: String = "",
@@ -108,7 +114,7 @@ private data class Custom(
 )
 
 /** Cifra la clave API con una llave AES del Android Keystore. */
-private object Vault {
+internal object Vault {
     private const val ALIAS = "openchat_api_keys"
 
     private fun secret(): SecretKey {
@@ -138,52 +144,47 @@ private object Vault {
     }.getOrDefault("")
 }
 
-private fun prefs(context: Context) = context.getSharedPreferences("providers", Context.MODE_PRIVATE)
+/** Proveedores y modelos guardados en openchat.db (clave cifrada con Vault). */
+internal fun loadCustom(context: Context): List<Custom> {
+    val fromDb = runCatching { OpenChatDb.get(context).listProviders() }.getOrDefault(emptyList())
+    if (fromDb.isNotEmpty()) return fromDb
 
-private fun loadCustom(context: Context): List<Custom> = runCatching {
-    val array = JSONArray(prefs(context).getString("list", "[]"))
-    List(array.length()) { i ->
-        val o = array.getJSONObject(i)
-        Custom(
-            id = o.getString("id"),
-            kind = ApiKind.valueOf(o.getString("kind")),
-            name = o.getString("name"),
-            baseUrl = o.getString("baseUrl"),
-            path = o.getString("path"),
-            key = Vault.open(o.getString("key")),
-            model = o.optString("model"),
-            models = o.optJSONArray("models")?.let { m ->
-                List(m.length()) { j ->
-                    val x = m.getJSONObject(j)
-                    Model(
-                        x.getString("id"), x.optString("alias"), x.optBoolean("images"),
-                        x.optBoolean("videos"), x.optBoolean("files"), x.optBoolean("tools")
-                    )
-                }
-            }.orEmpty()
-        )
-    }
-}.getOrDefault(emptyList())
-
-private fun storeCustom(context: Context, list: List<Custom>) {
-    val array = JSONArray()
-    list.forEach {
-        array.put(
-            JSONObject()
-                .put("id", it.id).put("kind", it.kind.name).put("name", it.name)
-                .put("baseUrl", it.baseUrl).put("path", it.path)
-                .put("key", Vault.seal(it.key)).put("model", it.model)
-                .put("models", JSONArray().apply {
-                    it.models.forEach { m ->
-                        put(
-                            JSONObject().put("id", m.id).put("alias", m.alias).put("images", m.images)
-                                .put("videos", m.videos).put("files", m.files).put("tools", m.tools)
+    // Migración única: lo que hubiera en el antiguo SharedPreferences pasa a la DB.
+    val legacy = runCatching {
+        val prefs = context.getSharedPreferences("providers", Context.MODE_PRIVATE)
+        val array = JSONArray(prefs.getString("list", "[]"))
+        List(array.length()) { i ->
+            val o = array.getJSONObject(i)
+            Custom(
+                id = o.getString("id"),
+                kind = ApiKind.valueOf(o.getString("kind")),
+                name = o.getString("name"),
+                baseUrl = o.getString("baseUrl"),
+                path = o.getString("path"),
+                key = Vault.open(o.getString("key")),
+                model = o.optString("model"),
+                models = o.optJSONArray("models")?.let { m ->
+                    List(m.length()) { j ->
+                        val x = m.getJSONObject(j)
+                        Model(
+                            x.getString("id"), x.optString("alias"), x.optBoolean("images"),
+                            x.optBoolean("videos"), x.optBoolean("files"), x.optBoolean("tools")
                         )
                     }
-                })
-        )
+                }.orEmpty()
+            )
+        }
+    }.getOrDefault(emptyList())
+    if (legacy.isNotEmpty()) {
+        storeCustom(context, legacy)
+        context.getSharedPreferences("providers", Context.MODE_PRIVATE)
+            .edit().remove("list").apply()
     }
-    prefs(context).edit().putString("list", array.toString()).apply()
+    return legacy
+}
+
+private fun storeCustom(context: Context, list: List<Custom>) {
+    OpenChatDb.get(context).replaceProviders(list)
 }
 
 /** Con modelo hace una petición real a la ruta elegida; sin modelo consulta /models. */
@@ -227,6 +228,129 @@ private fun testConnection(p: Custom): String = try {
     "No se pudo conectar: " + (e.message ?: e.javaClass.simpleName)
 }
 
+/** Mensaje del historial que se envía a la API; [images] son JPEG en base64. */
+internal data class ChatPayloadMessage(
+    val role: String, val text: String, val images: List<String> = emptyList()
+)
+
+private fun contentToText(node: Any?): String = when (node) {
+    is String -> node
+    is JSONArray -> (0 until node.length()).joinToString("") { i ->
+        val part = node.optJSONObject(i)
+        part?.optString("text")?.ifBlank { part.optString("content") }.orEmpty()
+    }
+    is JSONObject -> node.optString("text").ifBlank { node.optString("content") }
+    else -> ""
+}
+
+/**
+ * Llamada real de chat contra el proveedor. Sin streaming: devuelve el texto
+ * completo de la respuesta o lanza una excepción con el detalle del error.
+ * El selector de razonamiento es solo visual por ahora: no se envía parámetro alguno.
+ */
+internal fun chatCompletion(p: Custom, modelId: String, history: List<ChatPayloadMessage>): String {
+    val url = URL(p.baseUrl.trim().trimEnd('/') + p.path.trim())
+    val connection = url.openConnection() as HttpURLConnection
+    try {
+        connection.connectTimeout = 15000
+        connection.readTimeout = 120000
+        connection.instanceFollowRedirects = false
+        connection.doOutput = true
+        connection.setRequestProperty("Content-Type", "application/json")
+        if (p.kind == ApiKind.Anthropic) {
+            connection.setRequestProperty("x-api-key", p.key.trim())
+            connection.setRequestProperty("anthropic-version", "2023-06-01")
+        } else {
+            connection.setRequestProperty("Authorization", "Bearer " + p.key.trim())
+        }
+
+        val body = JSONObject().put("model", modelId.trim())
+        when (p.kind) {
+            ApiKind.Anthropic -> {
+                body.put("max_tokens", 2048)
+                body.put("messages", JSONArray().apply {
+                    history.filter { it.role == "user" || it.role == "assistant" }.forEach { msg ->
+                        val content: Any = if (msg.images.isEmpty()) {
+                            msg.text
+                        } else {
+                            JSONArray().apply {
+                                msg.images.forEach { img ->
+                                    put(JSONObject()
+                                        .put("type", "image")
+                                        .put("source", JSONObject()
+                                            .put("type", "base64")
+                                            .put("media_type", "image/jpeg")
+                                            .put("data", img)))
+                                }
+                                if (msg.text.isNotBlank()) put(JSONObject().put("type", "text").put("text", msg.text))
+                            }
+                        }
+                        put(JSONObject().put("role", msg.role).put("content", content))
+                    }
+                })
+            }
+            ApiKind.Responses -> {
+                body.put("input", JSONArray().apply {
+                    history.forEach { msg ->
+                        val content = JSONArray().apply {
+                            if (msg.text.isNotBlank()) put(JSONObject().put("type", "input_text").put("text", msg.text))
+                            msg.images.forEach { img ->
+                                put(JSONObject()
+                                    .put("type", "input_image")
+                                    .put("image_url", "data:image/jpeg;base64,$img"))
+                            }
+                        }
+                        put(JSONObject().put("role", msg.role).put("content", content))
+                    }
+                })
+            }
+            ApiKind.OpenAi -> {
+                body.put("messages", JSONArray().apply {
+                    history.forEach { msg ->
+                        val content: Any = if (msg.images.isEmpty()) {
+                            msg.text
+                        } else {
+                            JSONArray().apply {
+                                if (msg.text.isNotBlank()) put(JSONObject().put("type", "text").put("text", msg.text))
+                                msg.images.forEach { img ->
+                                    put(JSONObject()
+                                        .put("type", "image_url")
+                                        .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$img")))
+                                }
+                            }
+                        }
+                        put(JSONObject().put("role", msg.role).put("content", content))
+                    }
+                })
+            }
+        }
+        connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+
+        val code = connection.responseCode
+        if (code !in 200..299) {
+            val detail = connection.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            throw IllegalStateException("HTTP $code: " + detail.take(500))
+        }
+        val root = JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
+        val text = when (p.kind) {
+            ApiKind.Anthropic -> contentToText(root.optJSONArray("content"))
+            ApiKind.Responses -> root.optString("output_text").ifBlank {
+                val output = root.optJSONArray("output")
+                if (output == null) "" else (0 until output.length()).joinToString("") { i ->
+                    contentToText(output.optJSONObject(i)?.optJSONArray("content"))
+                }
+            }
+            ApiKind.OpenAi -> contentToText(
+                root.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")?.opt("content")
+            )
+        }
+        if (text.isBlank()) throw IllegalStateException("Respuesta vacía del proveedor")
+        return text.trim()
+    } finally {
+        connection.disconnect()
+    }
+}
+
 @Composable
 fun ProvidersScreen() {
     val context = LocalContext.current
@@ -262,37 +386,73 @@ fun ProvidersScreen() {
             viewing = it.id
         }
 
-        detail != null -> ProviderDetail(detail, onChange = { store(it) }, onEdit = { editing = detail })
+        detail != null -> ProviderDetail(
+            detail,
+            onChange = { store(it) },
+            onEdit = { editing = detail },
+            onDelete = {
+                saved = saved.filterNot { it.id == detail.id }
+                storeCustom(context, saved)
+                viewing = null
+            }
+        )
 
         choosing -> Card {
-            Text("¿Con qué API es compatible?", modifier = Modifier.padding(12.dp))
+            SelectorLabel("¿Con qué API es compatible?")
             ApiKind.entries.forEach { kind ->
-                ProviderRow(kind.title, onClick = { editing = Custom(UUID.randomUUID().toString(), kind) }) {
+                ProviderRow(
+                    kind.title,
+                    onClick = { editing = Custom(UUID.randomUUID().toString(), kind) },
+                    subtitle = kind.path
+                ) {
                     Text(kind.title.first().toString())
                 }
             }
         }
 
         else -> Card {
+            SelectorLabel("Proveedores")
             providers.forEach { provider ->
-                ProviderRow(provider.name, onClick = {
-                    if (saved.any { it.id == provider.id }) {
-                        viewing = provider.id
-                    } else {
-                        editing = Custom(provider.id, provider.kind, provider.name, provider.url)
+                val configured = saved.any { it.id == provider.id }
+                ProviderRow(
+                    provider.name,
+                    onClick = {
+                        if (configured) {
+                            viewing = provider.id
+                        } else {
+                            editing = Custom(provider.id, provider.kind, provider.name, provider.url)
+                        }
+                    },
+                    subtitle = provider.kind.title,
+                    trailing = {
+                        if (configured) Icon(
+                            Icons.Filled.Check, contentDescription = "Configurado",
+                            tint = MaterialTheme.colorScheme.primary
+                        ) else Icon(
+                            Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
-                }) { ProviderBadge(provider) }
+                ) { ProviderBadge(provider) }
             }
             HorizontalDivider(Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
-            ProviderRow("Agregar Proveedor", onClick = { choosing = true }) {
+            ProviderRow(
+                "Agregar proveedor",
+                onClick = { choosing = true },
+                subtitle = "OpenAI, Anthropic o Responses"
+            ) {
                 Icon(Icons.Filled.Add, contentDescription = null)
             }
             val own = saved.filterNot { it.id.startsWith("preset_") }
             if (own.isNotEmpty()) {
                 HorizontalDivider(Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
-                Text("Tus proveedores", modifier = Modifier.padding(12.dp))
+                SelectorLabel("Tus proveedores")
                 own.forEach { item ->
-                    ProviderRow(item.name, onClick = { viewing = item.id }) {
+                    ProviderRow(
+                        item.name,
+                        onClick = { viewing = item.id },
+                        subtitle = "${item.kind.title} · ${item.models.size} modelos"
+                    ) {
                         Text(item.name.take(1).uppercase())
                     }
                 }
@@ -302,19 +462,50 @@ fun ProvidersScreen() {
 }
 
 @Composable
-private fun ProviderDetail(p: Custom, onChange: (Custom) -> Unit, onEdit: () -> Unit) {
+private fun ProviderDetail(
+    p: Custom, onChange: (Custom) -> Unit, onEdit: () -> Unit, onDelete: () -> Unit
+) {
     val context = LocalContext.current
     var discovering by remember { mutableStateOf(false) }
     var modelForm by remember { mutableStateOf<Model?>(null) }
+    var confirmDelete by remember { mutableStateOf(false) }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
-        Text(p.name, style = MaterialTheme.typography.headlineMedium)
-        Spacer(Modifier.height(96.dp))
+        // Cabecera tipo selector: circulo + titulo 15sp + subtitulo 12sp
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(48.dp)
+                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f), CircleShape)
+            ) {
+                Text(p.name.take(1).uppercase(), style = MaterialTheme.typography.titleLarge)
+            }
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                Text(p.name, fontSize = 15.sp)
+                Text(
+                    "${p.kind.title} · ${p.baseUrl}",
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1
+                )
+            }
+        }
+        Spacer(Modifier.height(20.dp))
+        SelectorLabel("Clave API")
         Panel {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(12.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .padding(horizontal = 12.dp, vertical = 9.dp)
+            ) {
                 Column(Modifier.weight(1f)) {
-                    Text("Clave API", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text("••••••••••••" + if (p.key.length > 8) p.key.takeLast(4) else "")
+                    Text("Clave guardada", fontSize = 15.sp)
+                    Text(
+                        "••••••••••••" + if (p.key.length > 8) " " + p.key.takeLast(4) else "",
+                        fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
                 TextButton(onClick = {
                     val clip = ClipData.newPlainText("Clave API", p.key)
@@ -326,33 +517,74 @@ private fun ProviderDetail(p: Custom, onChange: (Custom) -> Unit, onEdit: () -> 
                 }) { Text("Copiar") }
             }
         }
-        Spacer(Modifier.height(12.dp))
-        if (!p.id.startsWith("preset_")) {
-            Panel {
-                Button(onClick = { discovering = true }, modifier = Modifier.fillMaxWidth().padding(8.dp)) {
-                    Text("Descubrir modelos")
-                }
-                OutlinedButton(
-                    onClick = { modelForm = Model("") },
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp)
-                ) { Text("Añadir modelo") }
-                p.models.forEach { m ->
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth().clickable { modelForm = m }.padding(start = 12.dp)
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(m.alias.ifBlank { m.id }, fontSize = 15.sp)
-                            if (m.alias.isNotBlank()) Text(m.id, fontSize = 12.sp)
-                        }
-                        TextButton(onClick = {
-                            onChange(p.copy(models = p.models.filterNot { it.id == m.id }))
-                        }) { Text("Quitar") }
+        Spacer(Modifier.height(16.dp))
+        SelectorLabel("Modelos")
+        Panel {
+            DetailActionRow(
+                title = "Descubrir modelos", subtitle = "Desde la API del proveedor",
+                icon = { Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                onClick = { discovering = true }
+            )
+            DetailActionRow(
+                title = "Añadir modelo", subtitle = "Escribe el ID y sus capacidades",
+                icon = { Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                onClick = { modelForm = Model("") }
+            )
+            if (p.models.isEmpty()) {
+                Text(
+                    "Sin modelos todavía",
+                    fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                )
+            }
+            p.models.forEach { m ->
+                val caps = listOf(
+                    if (m.images) "Imágenes" else null,
+                    if (m.videos) "Videos" else null,
+                    if (m.files) "Archivos" else null,
+                    if (m.tools) "Tools" else null
+                ).filterNotNull().joinToString(" · ").ifBlank { "Sin capacidades" }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .clickable { modelForm = m }
+                        .padding(horizontal = 12.dp, vertical = 9.dp)
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(m.alias.ifBlank { m.id }, fontSize = 15.sp)
+                        Text(
+                            if (m.alias.isNotBlank()) "${m.id} · $caps" else caps,
+                            fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
+                    TextButton(onClick = {
+                        onChange(p.copy(models = p.models.filterNot { it.id == m.id }))
+                    }) { Text("Quitar") }
                 }
             }
         }
+        Spacer(Modifier.height(12.dp))
         TextButton(onClick = onEdit) { Text("Editar configuración") }
+        TextButton(onClick = { confirmDelete = true }) {
+            Text("Eliminar proveedor", color = MaterialTheme.colorScheme.error)
+        }
+    }
+
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            confirmButton = {
+                TextButton(onClick = { confirmDelete = false; onDelete() }) {
+                    Text("Eliminar", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDelete = false }) { Text("Cancelar") }
+            },
+            title = { Text("Eliminar proveedor") },
+            text = { Text("Se borrara ${p.name} con su clave y sus modelos guardados.") }
+        )
     }
 
     if (discovering) {
@@ -366,16 +598,63 @@ private fun ProviderDetail(p: Custom, onChange: (Custom) -> Unit, onEdit: () -> 
     }
 }
 
+/** Etiqueta de sección estilo selector: 12sp en onSurfaceVariant. */
+@Composable
+private fun SelectorLabel(text: String) {
+    Text(
+        text, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = 12.dp, top = 8.dp, bottom = 6.dp)
+    )
+}
+
+/** Superficie tipo MenuCard del selector de modelos: 26dp, borde 1dp, sombra 12dp. */
+@Composable
+private fun SelectorSurface(
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(26.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f)),
+        shadowElevation = 12.dp,
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(Modifier.padding(8.dp), content = content)
+    }
+}
+
 @Composable
 private fun Panel(content: @Composable ColumnScope.() -> Unit) {
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(26.dp))
-            .background(MaterialTheme.colorScheme.surface)
-            .padding(8.dp),
-        content = content
-    )
+    SelectorSurface(content = content)
+}
+
+/** Fila con icono en circulo, titulo 15sp y subtitulo 12sp, como MenuRow. */
+@Composable
+private fun DetailActionRow(
+    title: String, subtitle: String,
+    icon: @Composable () -> Unit, onClick: () -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 9.dp)
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.size(38.dp)
+                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f), CircleShape)
+        ) {
+            icon()
+        }
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, fontSize = 15.sp)
+            Text(subtitle, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
 }
 
 /** Devuelve los ID de modelos del proveedor, o lanza una excepción con el motivo. */
@@ -392,7 +671,11 @@ private fun fetchModels(p: Custom): List<String> {
         } else {
             connection.setRequestProperty("Authorization", "Bearer " + p.key)
         }
-        check(connection.responseCode in 200..299) { "Error HTTP ${connection.responseCode}" }
+        val code = connection.responseCode
+        if (code !in 200..299) {
+            val detail = connection.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            throw IllegalStateException("HTTP $code: " + detail.take(300))
+        }
         val data = JSONObject(connection.inputStream.bufferedReader().use { it.readText() }).getJSONArray("data")
         return List(data.length()) { data.getJSONObject(it).getString("id") }.sorted()
     } finally {
@@ -478,11 +761,9 @@ private fun Card(content: @Composable ColumnScope.() -> Unit) {
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
             .padding(16.dp)
-            .clip(RoundedCornerShape(26.dp))
-            .background(MaterialTheme.colorScheme.surface)
-            .padding(8.dp),
-        content = content
-    )
+    ) {
+        SelectorSurface(content = content)
+    }
 }
 
 @Composable
@@ -501,14 +782,34 @@ private fun ProviderForm(initial: Custom, onSave: (Custom) -> Unit) {
 
     Card {
         val preset = p.id.startsWith("preset_")
-        Text(if (preset) p.name else p.kind.title, modifier = Modifier.padding(12.dp))
+        // Cabecera tipo selector: circulo + titulo 15sp + subtitulo 12sp
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.size(40.dp)
+                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f), CircleShape)
+            ) {
+                Text((if (preset) p.name else p.kind.title).take(1))
+            }
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                Text(if (preset) p.name else p.kind.title, fontSize = 15.sp)
+                Text(
+                    if (preset) p.baseUrl else p.kind.path,
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1
+                )
+            }
+        }
         if (!preset) {
             Field("Nombre del proveedor", p.name) { change(p.copy(name = it)) }
             Field("URL base (https://…/v1)", p.baseUrl, KeyboardType.Uri) { change(p.copy(baseUrl = it)) }
             Field("Ruta de la API", p.path, KeyboardType.Uri) { change(p.copy(path = it)) }
         }
         Field("Clave API", p.key, KeyboardType.Password) { change(p.copy(key = it)) }
-        if (!preset) Field("Modelo para probar (opcional)", p.model) { change(p.copy(model = it)) }
+        Field("Modelo para probar (opcional)", p.model) { change(p.copy(model = it)) }
         OutlinedButton(
             enabled = valid && !testing,
             modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
@@ -543,6 +844,7 @@ private fun Field(
     OutlinedTextField(
         value = value,
         onValueChange = onChange,
+        shape = RoundedCornerShape(18.dp),
         label = { Text(label) },
         singleLine = true,
         keyboardOptions = KeyboardOptions(keyboardType = type),
@@ -556,14 +858,20 @@ private fun Field(
 }
 
 @Composable
-private fun ProviderRow(name: String, onClick: () -> Unit, badge: @Composable () -> Unit) {
+private fun ProviderRow(
+    name: String,
+    onClick: () -> Unit,
+    subtitle: String? = null,
+    trailing: (@Composable () -> Unit)? = null,
+    badge: @Composable () -> Unit
+) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(18.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 12.dp)
+            .padding(horizontal = 12.dp, vertical = 9.dp)
     ) {
         Box(
             contentAlignment = Alignment.Center,
@@ -574,7 +882,13 @@ private fun ProviderRow(name: String, onClick: () -> Unit, badge: @Composable ()
             badge()
         }
         Spacer(Modifier.width(14.dp))
-        Text(name, fontSize = 15.sp)
+        Column(Modifier.weight(1f)) {
+            Text(name, fontSize = 15.sp)
+            if (subtitle != null) {
+                Text(subtitle, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        trailing?.invoke()
     }
 }
 
