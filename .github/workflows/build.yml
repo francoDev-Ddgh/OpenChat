@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build Android APK (release sin firmar)
 
 on:
   push:
@@ -23,11 +23,11 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Build debug APK
-        run: gradle :app:assembleDebug --no-daemon
+      - name: Build release (sin firmar, R8)
+        run: gradle :app:assembleRelease --no-daemon
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: OpenChat-debug
-          path: app/build/outputs/apk/debug/*.apk
+          name: OpenChat-release-unsigned
+          path: app/build/outputs/apk/release/*.apk
