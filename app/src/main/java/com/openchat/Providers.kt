@@ -91,6 +91,66 @@ internal data class ModelChoice(
     val label: String, val provider: String, val model: Model, val providerId: String = ""
 )
 
+/**
+ * Modelos precargados de cada proveedor predefinido: al guardar la clave API
+ * del proveedor, estos modelos quedan registrados en la DB y listos para
+ * chatear sin descubrirlos. El alias es el nombre visible; el id es el que
+ * se envía a la API (editable desde el detalle del proveedor). Las URLs y el
+ * tipo de los presets no cambian.
+ */
+private val presetModels: Map<String, List<Model>> = mapOf(
+    // Google Gemini (endpoint compatible con OpenAI)
+    "preset_logo_gemini" to listOf(
+        Model(id = "gemini-3.8-flash", alias = "Gemini 3.8 Flash", images = true, videos = true, files = true, tools = true),
+        Model(id = "gemini-4-hydrogen", alias = "Gemini 4 Hydrogen", images = true, videos = true, files = true, tools = true),
+        Model(id = "gemini-4-helium", alias = "Gemini 4 Helium", images = true, videos = true, files = true, tools = true)
+    ),
+    // DeepSeek
+    "preset_logo_deepseek" to listOf(
+        Model(id = "deepseek-v4.1-flash-1017", alias = "DeepSeek V4.1 Flash 1017", tools = true),
+        Model(id = "deepseek-v4.1-flash-1214", alias = "DeepSeek V4.1 Flash 1214", tools = true),
+        Model(id = "deepseek-v4-pro", alias = "DeepSeek V4 Pro", tools = true)
+    ),
+    // OpenAI
+    "preset_logo_openai" to listOf(
+        Model(id = "gpt-6-luna", alias = "GPT 6 Luna", images = true, files = true, tools = true),
+        Model(id = "gpt-6.1-terra", alias = "GPT 6.1 Terra", images = true, files = true, tools = true),
+        Model(id = "gpt-6.2-sol", alias = "GPT 6.2 Sol", images = true, files = true, tools = true),
+        Model(id = "gpt-6.2-astra", alias = "GPT 6.2 Astra", images = true, files = true, tools = true),
+        Model(id = "gpt-6.3-astra", alias = "GPT 6.3 Astra", images = true, files = true, tools = true)
+    ),
+    // Anthropic Claude
+    "preset_logo_anthropic" to listOf(
+        Model(id = "claude-opus-5", alias = "Opus 5", images = true, files = true, tools = true),
+        Model(id = "claude-opus-5-5", alias = "Opus 5.5", images = true, files = true, tools = true),
+        Model(id = "claude-opus-5-6", alias = "Opus 5.6", images = true, files = true, tools = true),
+        Model(id = "claude-sonnet-5-5", alias = "Sonnet 5.5", images = true, files = true, tools = true),
+        Model(id = "claude-sonnet-5-6", alias = "Sonnet 5.6", images = true, files = true, tools = true),
+        Model(id = "claude-haiku-5-5", alias = "Haiku 5.5", images = true, files = true, tools = true)
+    )
+)
+
+/** Añade los modelos precargados que falten a un proveedor predefinido. */
+private fun withPresetDefaults(p: Custom): Custom {
+    val defaults = presetModels[p.id] ?: return p
+    val known = p.models.map { it.id }.toSet()
+    return p.copy(models = p.models + defaults.filter { it.id !in known })
+}
+
+/**
+ * Una sola vez: los proveedores predefinidos ya configurados antes de esta
+ * versión reciben sus modelos precargados. Después no se fuerza nada más
+ * (los modelos se pueden quitar o editar con normalidad).
+ */
+private fun seedPresetModelsOnce(context: Context, list: List<Custom>): List<Custom> {
+    val prefs = context.getSharedPreferences("providers", Context.MODE_PRIVATE)
+    if (prefs.getBoolean("preset_models_seeded_v1", false)) return list
+    val seeded = list.map { withPresetDefaults(it) }
+    if (seeded != list) storeCustom(context, seeded)
+    prefs.edit().putBoolean("preset_models_seeded_v1", true).apply()
+    return seeded
+}
+
 /** Modelos que el usuario agregó a sus proveedores, para el selector del chat. */
 internal fun addedModels(context: Context): List<ModelChoice> {
     val all = loadCustom(context).flatMap { p -> p.models.map { p to it } }
@@ -147,7 +207,7 @@ internal object Vault {
 /** Proveedores y modelos guardados en openchat.db (clave cifrada con Vault). */
 internal fun loadCustom(context: Context): List<Custom> {
     val fromDb = runCatching { OpenChatDb.get(context).listProviders() }.getOrDefault(emptyList())
-    if (fromDb.isNotEmpty()) return fromDb
+    if (fromDb.isNotEmpty()) return seedPresetModelsOnce(context, fromDb)
 
     // Migración única: lo que hubiera en el antiguo SharedPreferences pasa a la DB.
     val legacy = runCatching {
@@ -180,7 +240,7 @@ internal fun loadCustom(context: Context): List<Custom> {
         context.getSharedPreferences("providers", Context.MODE_PRIVATE)
             .edit().remove("list").apply()
     }
-    return legacy
+    return seedPresetModelsOnce(context, legacy)
 }
 
 private fun storeCustom(context: Context, list: List<Custom>) {
@@ -379,11 +439,14 @@ fun ProvidersScreen() {
     }
 
     when {
-        form != null -> ProviderForm(form) {
-            store(it)
+        form != null -> ProviderForm(form) { result ->
+            // Proveedor nuevo: precargar sus modelos si es uno predefinido.
+            // Al editar uno ya guardado se respeta su lista tal cual.
+            val toStore = if (saved.any { it.id == result.id }) result else withPresetDefaults(result)
+            store(toStore)
             editing = null
             choosing = false
-            viewing = it.id
+            viewing = result.id
         }
 
         detail != null -> ProviderDetail(

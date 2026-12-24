@@ -649,27 +649,26 @@ private fun MessageBubble(message: Message) {
             }
         }
         if (message.text.isNotEmpty()) {
-            Surface(
-                shape = if (mine) RoundedCornerShape(20.dp, 20.dp, 4.dp, 20.dp)
-                else RoundedCornerShape(20.dp, 20.dp, 20.dp, 4.dp),
-                color = if (mine) Accent else MaterialTheme.colorScheme.surface,
-                modifier = Modifier.widthIn(max = 320.dp)
-            ) {
-                if (mine) {
+            if (mine) {
+                // Mensajes del usuario: burbuja azul a la derecha, sin cambios.
+                Surface(
+                    shape = RoundedCornerShape(20.dp, 20.dp, 4.dp, 20.dp),
+                    color = Accent,
+                    modifier = Modifier.widthIn(max = 320.dp)
+                ) {
                     Text(
                         text = message.text,
                         color = Color.White,
                         fontSize = 16.sp,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
                     )
-                } else {
-                    // Respuestas de la IA en Markdown; codigo y tablas con
-                    // desplazamiento horizontal interno, sin desbordar la burbuja.
-                    Box(
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
-                    ) {
-                        AssistantMarkdown(message.text)
-                    }
+                }
+            } else {
+                // Respuestas de la IA: sin burbuja, fondo ni bordes; el Markdown
+                // va directo sobre el fondo principal a todo el ancho disponible
+                // (codigo y tablas mantienen su desplazamiento horizontal interno).
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    AssistantMarkdown(message.text)
                 }
             }
         }
