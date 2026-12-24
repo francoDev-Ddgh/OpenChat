@@ -2,6 +2,7 @@
 
 package com.openchat
 
+import androidx.compose.ui.draw.alpha
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -620,7 +621,8 @@ private fun MenuRow(
     onClick: () -> Unit,
     icon: ImageVector? = null,
     subtitle: String? = null,
-    selected: Boolean = false
+    selected: Boolean = false,
+    enabled: Boolean = true
 ) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -632,6 +634,7 @@ private fun MenuRow(
                 else Color.Transparent
             )
             .clickable(onClick = onClick)
+            .alpha(if (enabled) 1f else 0.38f)
             .padding(horizontal = 12.dp, vertical = 9.dp)
     ) {
         if (icon != null) {
@@ -670,6 +673,13 @@ private fun InputBar(
     val scope = rememberCoroutineScope()
     var showAttach by remember { mutableStateOf(false) }
     var showModels by remember { mutableStateOf(false) }
+    val added = remember(showModels, showAttach) { addedModels(context) }
+    val caps = added.find { it.label == model }?.model
+
+    fun unsupported() {
+        showAttach = false
+        Toast.makeText(context, "Este modelo no soporta este formato", Toast.LENGTH_SHORT).show()
+    }
     var cameraUri by rememberSaveable { mutableStateOf<String?>(null) }
 
     fun add(uris: List<Uri>) {
@@ -814,7 +824,8 @@ private fun InputBar(
 
         if (showAttach) {
             MenuCard(width = 220, onDismiss = { showAttach = false }) {
-                MenuRow("Cámara", icon = Icons.Outlined.PhotoCamera, onClick = {
+                MenuRow("Cámara", icon = Icons.Outlined.PhotoCamera, enabled = caps?.images != false, onClick = {
+                    if (caps?.images == false) return@MenuRow unsupported()
                     open("la cámara") {
                         val dir = File(context.cacheDir, "camera").apply { mkdirs() }
                         val file = File(dir, "foto_${System.currentTimeMillis()}.jpg")
@@ -823,14 +834,22 @@ private fun InputBar(
                         camera.launch(uri)
                     }
                 })
-                MenuRow("Fotos", icon = Icons.Outlined.Photo, onClick = {
+                MenuRow("Fotos", icon = Icons.Outlined.Photo, enabled = caps == null || caps.images || caps.videos, onClick = {
+                    if (caps != null && !caps.images && !caps.videos) return@MenuRow unsupported()
                     open("las fotos") {
                         photos.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                            PickVisualMediaRequest(
+                                when {
+                                    caps?.videos == false -> ActivityResultContracts.PickVisualMedia.ImageOnly
+                                    caps?.images == false -> ActivityResultContracts.PickVisualMedia.VideoOnly
+                                    else -> ActivityResultContracts.PickVisualMedia.ImageAndVideo
+                                }
+                            )
                         )
                     }
                 })
-                MenuRow("Archivos", icon = Icons.Outlined.UploadFile, onClick = {
+                MenuRow("Archivos", icon = Icons.Outlined.UploadFile, enabled = caps?.files != false, onClick = {
+                    if (caps?.files == false) return@MenuRow unsupported()
                     open("los archivos") { files.launch(arrayOf("*/*")) }
                 })
             }
@@ -846,6 +865,14 @@ private fun InputBar(
                         onModel(name)
                         showModels = false
                     })
+                }
+                Column(Modifier.heightIn(max = 220.dp).verticalScroll(rememberScrollState())) {
+                    added.forEach { choice ->
+                        MenuRow(choice.label, subtitle = choice.provider, selected = choice.label == model, onClick = {
+                            onModel(choice.label)
+                            showModels = false
+                        })
+                    }
                 }
                 HorizontalDivider(Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
                 Text(
