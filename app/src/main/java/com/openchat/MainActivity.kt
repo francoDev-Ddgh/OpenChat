@@ -884,29 +884,41 @@ private fun InputBar(
                         Icon(Icons.Filled.Add, contentDescription = "Adjuntar")
                     }
 
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .height(42.dp)
-                            .clip(CircleShape)
-                            .background(chip)
-                            .clickable {
-                                showAttach = false
-                                showModels = true
-                            }
-                            .padding(horizontal = 16.dp)
-                    ) {
-                        Text(model, fontSize = 13.sp, maxLines = 1)
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            effort,
-                            fontSize = 13.sp,
-                            maxLines = 1,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                    // El contenedor ocupa todo el espacio flexible: el boton de enviar
+                    // siempre queda visible. La pastilla se ajusta a ese hueco y el
+                    // nombre del modelo se trunca con ellipsis si no cabe (el valor
+                    // completo se conserva intacto en `model`).
+                    Row(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .height(42.dp)
+                                .clip(CircleShape)
+                                .background(chip)
+                                .clickable {
+                                    showAttach = false
+                                    showModels = true
+                                }
+                                .padding(horizontal = 16.dp)
+                        ) {
+                            Text(
+                                model,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                effort,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
-
-                    Spacer(Modifier.weight(1f))
 
                     IconButton(
                         onClick = onSend,
