@@ -102,12 +102,16 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import com.mikepenz.markdown.compose.components.MarkdownComponent
 import com.mikepenz.markdown.compose.components.markdownComponents
-import com.mikepenz.markdown.compose.elements.highlightedCodeBlock
-import com.mikepenz.markdown.compose.elements.highlightedCodeFence
+import com.mikepenz.markdown.compose.elements.MarkdownCodeBlock
+import com.mikepenz.markdown.compose.elements.MarkdownCodeFence
+import com.mikepenz.markdown.compose.elements.MarkdownHighlightedCode
 import com.mikepenz.markdown.m3.Markdown
 import com.mikepenz.markdown.m3.markdownColor
 import com.mikepenz.markdown.m3.markdownTypography
+import dev.snipme.highlights.Highlights
+import dev.snipme.highlights.model.SyntaxThemes
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
@@ -688,6 +692,55 @@ private fun SidePanel(
  * Es una función pura del texto, así que también sirve si en el futuro
  * las respuestas llegan por streaming.
  */
+/**
+ * Cuadro de codigo: contenedor con cabecera (lenguaje + boton copiar) y el
+ * codigo resaltado dentro, con desplazamiento horizontal en pantallas
+ * estrechas. El resaltado lo hace la libreria Highlights con el tema segun
+ * el modo oscuro/claro del sistema.
+ */
+@Composable
+private fun CodeBox(code: String, language: String?, highlights: Highlights.Builder) {
+    val context = LocalContext.current
+    val scheme = MaterialTheme.colorScheme
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 8.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(scheme.onSurface.copy(alpha = 0.08f))
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 2.dp)
+        ) {
+            Text(
+                text = (language?.takeIf { it.isNotBlank() } ?: "code").uppercase(),
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                color = scheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            IconButton(
+                onClick = {
+                    val clip = ClipData.newPlainText("Código", code)
+                    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+                    Toast.makeText(context, "Código copiado", Toast.LENGTH_SHORT).show()
+                },
+                modifier = Modifier.size(32.dp)
+            ) {
+                Icon(
+                    Icons.Filled.ContentCopy,
+                    contentDescription = "Copiar código",
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+        MarkdownHighlightedCode(code, language, highlights)
+    }
+}
+
 @Composable
 private fun AssistantMarkdown(content: String) {
     val context = LocalContext.current
@@ -706,6 +759,22 @@ private fun AssistantMarkdown(content: String) {
                     }
                 }
             }
+        }
+    }
+
+    // Cuadros de codigo: cabecera con lenguaje + boton copiar + codigo resaltado.
+    val isDark = isSystemInDarkTheme()
+    val highlightsBuilder = remember(isDark) {
+        Highlights.Builder(theme = SyntaxThemes.default(darkMode = isDark))
+    }
+    val codeBoxFence: MarkdownComponent = { model ->
+        MarkdownCodeFence(model.content, model.node) { code, language ->
+            CodeBox(code, language, highlightsBuilder)
+        }
+    }
+    val codeBoxBlock: MarkdownComponent = { model ->
+        MarkdownCodeBlock(model.content, model.node) { code, language ->
+            CodeBox(code, language, highlightsBuilder)
         }
     }
 
@@ -747,8 +816,8 @@ private fun AssistantMarkdown(content: String) {
                 )
             ),
             components = markdownComponents(
-                codeBlock = highlightedCodeBlock,
-                codeFence = highlightedCodeFence
+                codeBlock = codeBoxBlock,
+                codeFence = codeBoxFence
             ),
             modifier = Modifier
         )
