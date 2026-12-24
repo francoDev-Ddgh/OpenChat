@@ -1,4 +1,4 @@
-name: Build Android APK (release sin firmar)
+name: Build Android APK (release sin firmar, Ubuntu)
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
