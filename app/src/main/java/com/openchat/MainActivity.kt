@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalMaterial3Api::class)
+@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalTextApi::class)
 
 package com.openchat
 
@@ -25,6 +25,11 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.ExperimentalTextApi
+import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontVariation
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
@@ -36,11 +41,34 @@ private val PageBg = Color(0xFFF0F0F0)
 private val CardBg = Color(0xFFFFFFFF)
 private val Muted = Color(0xFF6B7280)
 
+private fun slab(weight: FontWeight) = Font(
+    resId = R.font.roboto_slab,
+    weight = weight,
+    variationSettings = FontVariation.Settings(FontVariation.weight(weight.weight))
+)
+
+private val AppFont = FontFamily(
+    slab(FontWeight.Normal),
+    slab(FontWeight.Medium),
+    slab(FontWeight.Bold)
+)
+
+private val AppTypography = Typography().run {
+    copy(
+        titleLarge = titleLarge.copy(fontFamily = AppFont),
+        bodyLarge = bodyLarge.copy(fontFamily = AppFont),
+        bodyMedium = bodyMedium.copy(fontFamily = AppFont),
+        bodySmall = bodySmall.copy(fontFamily = AppFont),
+        labelLarge = labelLarge.copy(fontFamily = AppFont)
+    )
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
             MaterialTheme(
+                typography = AppTypography,
                 colorScheme = lightColorScheme(
                     primary = Accent,
                     background = PageBg,
@@ -209,7 +237,7 @@ fun InputBar(
             BasicTextField(
                 value = text,
                 onValueChange = onTextChange,
-                textStyle = TextStyle(fontSize = 16.sp, color = Color.Black),
+                textStyle = TextStyle(fontFamily = AppFont, fontSize = 16.sp, color = Color.Black),
                 maxLines = 4,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                 keyboardActions = KeyboardActions(onSend = { onSend() }),
