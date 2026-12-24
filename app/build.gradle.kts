@@ -42,11 +42,14 @@ android {
 }
 
 dependencies {
-    implementation(platform("androidx.compose:compose-bom:2024.09.00"))
+    implementation(platform("androidx.compose:compose-bom:2024.12.01"))
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-compose:1.9.2")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.compose.ui:ui-tooling-preview")
+    // Render Markdown (Compose) para respuestas de la IA + resaltado de código
+    implementation("com.mikepenz:multiplatform-markdown-renderer-m3-android:0.30.0")
+    implementation("com.mikepenz:multiplatform-markdown-renderer-code-android:0.30.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

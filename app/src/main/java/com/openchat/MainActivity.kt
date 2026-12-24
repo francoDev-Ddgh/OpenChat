@@ -4,6 +4,7 @@ package com.openchat
 
 import androidx.compose.ui.draw.alpha
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -81,13 +82,23 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.text.ExperimentalTextApi
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontVariation
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import com.mikepenz.markdown.compose.components.markdownComponents
+import com.mikepenz.markdown.compose.elements.highlightedCodeBlock
+import com.mikepenz.markdown.compose.elements.highlightedCodeFence
+import com.mikepenz.markdown.m3.Markdown
+import com.mikepenz.markdown.m3.markdownColor
+import com.mikepenz.markdown.m3.markdownTypography
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
@@ -545,6 +556,82 @@ private fun SidePanel(
     }
 }
 
+/**
+ * Respuestas de la IA renderizadas como Markdown (GFM) con la librería
+ * multiplatform-markdown-renderer. Solo se usa en mensajes del asistente:
+ * el texto guardado en la DB no se modifica y los mensajes del usuario
+ * siguen en texto plano. Sin WebView ni ejecución de HTML: el parser
+ * produce componentes Compose y los enlaces se limitan a http/https.
+ * Es una función pura del texto, así que también sirve si en el futuro
+ * las respuestas llegan por streaming.
+ */
+@Composable
+private fun AssistantMarkdown(content: String) {
+    val context = LocalContext.current
+    val scheme = MaterialTheme.colorScheme
+    val type = MaterialTheme.typography
+
+    // Solo enlaces web seguros: nada de intent:, javascript: ni otros esquemas.
+    val safeUriHandler = remember(context) {
+        object : UriHandler {
+            override fun openUri(uri: String) {
+                runCatching {
+                    val parsed = Uri.parse(uri)
+                    val name = parsed.scheme?.lowercase()
+                    if (name == "http" || name == "https") {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, parsed))
+                    }
+                }
+            }
+        }
+    }
+
+    CompositionLocalProvider(LocalUriHandler provides safeUriHandler) {
+        Markdown(
+            content = content,
+            colors = markdownColor(
+                text = scheme.onSurface,
+                codeText = scheme.onSurface,
+                inlineCodeText = scheme.onSurface,
+                linkText = Accent,
+                codeBackground = scheme.onSurface.copy(alpha = 0.08f),
+                inlineCodeBackground = scheme.onSurface.copy(alpha = 0.10f),
+                dividerColor = scheme.onSurface.copy(alpha = 0.18f),
+                tableText = scheme.onSurface,
+                tableBackground = scheme.onSurface.copy(alpha = 0.04f)
+            ),
+            typography = markdownTypography(
+                h1 = type.headlineMedium.copy(fontSize = 22.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold),
+                h2 = type.headlineSmall.copy(fontSize = 20.sp, lineHeight = 26.sp, fontWeight = FontWeight.Bold),
+                h3 = type.titleLarge.copy(fontSize = 18.sp, lineHeight = 24.sp, fontWeight = FontWeight.Bold),
+                h4 = type.titleMedium.copy(fontSize = 16.sp, lineHeight = 22.sp, fontWeight = FontWeight.Bold),
+                h5 = type.titleMedium.copy(fontSize = 15.sp, lineHeight = 21.sp, fontWeight = FontWeight.Bold),
+                h6 = type.titleMedium.copy(fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Bold),
+                text = type.bodyLarge,
+                paragraph = type.bodyLarge,
+                ordered = type.bodyLarge,
+                bullet = type.bodyLarge,
+                list = type.bodyLarge,
+                quote = type.bodyLarge.copy(fontStyle = FontStyle.Italic),
+                code = type.bodyMedium.copy(
+                    fontFamily = FontFamily.Monospace, fontSize = 13.sp, lineHeight = 18.sp
+                ),
+                inlineCode = type.bodyLarge.copy(
+                    fontFamily = FontFamily.Monospace, fontSize = 14.sp, lineHeight = 20.sp
+                ),
+                link = type.bodyLarge.copy(
+                    fontWeight = FontWeight.Bold, textDecoration = TextDecoration.Underline
+                )
+            ),
+            components = markdownComponents(
+                codeBlock = highlightedCodeBlock,
+                codeFence = highlightedCodeFence
+            ),
+            modifier = Modifier
+        )
+    }
+}
+
 @Composable
 private fun MessageBubble(message: Message) {
     val mine = message.role != "assistant"
@@ -568,12 +655,22 @@ private fun MessageBubble(message: Message) {
                 color = if (mine) Accent else MaterialTheme.colorScheme.surface,
                 modifier = Modifier.widthIn(max = 320.dp)
             ) {
-                Text(
-                    text = message.text,
-                    color = if (mine) Color.White else MaterialTheme.colorScheme.onSurface,
-                    fontSize = 16.sp,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
-                )
+                if (mine) {
+                    Text(
+                        text = message.text,
+                        color = Color.White,
+                        fontSize = 16.sp,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                    )
+                } else {
+                    // Respuestas de la IA en Markdown; codigo y tablas con
+                    // desplazamiento horizontal interno, sin desbordar la burbuja.
+                    Box(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                    ) {
+                        AssistantMarkdown(message.text)
+                    }
+                }
             }
         }
     }
