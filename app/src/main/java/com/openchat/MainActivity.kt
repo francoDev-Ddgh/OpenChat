@@ -25,7 +25,27 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
+import android.graphics.ImageDecoder
+import android.os.Build
+import android.widget.Toast
+import androidx.core.content.FileProvider
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.scaleIn
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
+import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import androidx.activity.ComponentActivity
@@ -504,15 +524,121 @@ private fun loadAttachment(context: Context, uri: Uri): Attachment {
     }
     val image = runCatching {
         if (context.contentResolver.getType(uri)?.startsWith("image/") != true) return@runCatching null
-        fun open() = context.contentResolver.openInputStream(uri)
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        open()?.use { BitmapFactory.decodeStream(it, null, bounds) }
-        var sample = 1
-        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 512) sample *= 2
-        val options = BitmapFactory.Options().apply { inSampleSize = sample }
-        open()?.use { BitmapFactory.decodeStream(it, null, options) }?.asImageBitmap()
+        decodeThumbnail(context, uri)?.asImageBitmap()
     }.getOrNull()
     return Attachment(name, image)
+}
+
+private fun decodeThumbnail(context: Context, uri: Uri): Bitmap? {
+    fun sampleFor(width: Int, height: Int): Int {
+        var sample = 1
+        while (maxOf(width, height) / sample > 512) sample *= 2
+        return sample
+    }
+    // ImageDecoder respeta la rotacion de las fotos de la camara
+    if (Build.VERSION.SDK_INT >= 28) {
+        val source = ImageDecoder.createSource(context.contentResolver, uri)
+        return ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            decoder.setTargetSampleSize(sampleFor(info.size.width, info.size.height))
+        }
+    }
+    fun open() = context.contentResolver.openInputStream(uri)
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    open()?.use { BitmapFactory.decodeStream(it, null, bounds) }
+    val options = BitmapFactory.Options().apply {
+        inSampleSize = sampleFor(bounds.outWidth, bounds.outHeight)
+    }
+    return open()?.use { BitmapFactory.decodeStream(it, null, options) }
+}
+
+private class AboveComposer(private val side: Int, private val top: Int) : PopupPositionProvider {
+    override fun calculatePosition(
+        anchorBounds: IntRect,
+        windowSize: IntSize,
+        layoutDirection: LayoutDirection,
+        popupContentSize: IntSize
+    ) = IntOffset(
+        anchorBounds.left + side,
+        (anchorBounds.top - popupContentSize.height).coerceAtLeast(top)
+    )
+}
+
+@Composable
+private fun MenuCard(width: Int, onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    val density = LocalDensity.current
+    val position = remember(density) {
+        with(density) { AboveComposer(10.dp.roundToPx(), 40.dp.roundToPx()) }
+    }
+    val visible = remember { MutableTransitionState(false) }.apply { targetState = true }
+    Popup(
+        popupPositionProvider = position,
+        onDismissRequest = onDismiss,
+        properties = PopupProperties(focusable = false)
+    ) {
+        AnimatedVisibility(
+            visibleState = visible,
+            enter = fadeIn() + scaleIn(initialScale = 0.85f, transformOrigin = TransformOrigin(0f, 1f))
+        ) {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(26.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f)),
+                shadowElevation = 12.dp,
+                modifier = Modifier
+                    .padding(6.dp)
+                    .width(width.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 380.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(8.dp),
+                    content = content
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MenuRow(
+    title: String,
+    onClick: () -> Unit,
+    icon: ImageVector? = null,
+    subtitle: String? = null,
+    selected: Boolean = false
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(
+                if (selected) MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                else Color.Transparent
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 9.dp)
+    ) {
+        if (icon != null) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(38.dp)
+                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f), CircleShape)
+            ) {
+                Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp))
+            }
+            Spacer(Modifier.width(14.dp))
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, fontSize = 15.sp)
+            if (subtitle != null) {
+                Text(subtitle, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        if (selected) Icon(Icons.Filled.Check, contentDescription = "Elegido", tint = Accent)
+    }
 }
 
 @Composable
@@ -530,6 +656,7 @@ private fun InputBar(
     val scope = rememberCoroutineScope()
     var showAttach by remember { mutableStateOf(false) }
     var showModels by remember { mutableStateOf(false) }
+    var cameraUri by rememberSaveable { mutableStateOf<String?>(null) }
 
     fun add(uris: List<Uri>) {
         scope.launch {
@@ -538,118 +665,105 @@ private fun InputBar(
         }
     }
 
-    val camera = rememberLauncherForActivityResult(
-        ActivityResultContracts.TakePicturePreview()
-    ) { photo: Bitmap? ->
-        if (photo != null) attachments.add(Attachment("Foto", photo.asImageBitmap()))
+    // Camara del sistema, foto a resolucion completa
+    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
+        if (saved) cameraUri?.let { add(listOf(Uri.parse(it))) }
     }
+    // Selector de medios de Android
     val photos = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(10)
     ) { add(it) }
+    // Explorador de documentos del sistema (DocumentsUI)
     val files = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { add(it) }
 
+    fun open(what: String, action: () -> Unit) {
+        showAttach = false
+        runCatching(action).onFailure {
+            Toast.makeText(context, "No se pudo abrir $what", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     val canSend = text.isNotBlank() || attachments.isNotEmpty()
     val chip = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
 
-    Surface(
-        color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(28.dp),
-        shadowElevation = 4.dp,
-        modifier = Modifier
-            .fillMaxWidth()
-            .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
-            .padding(horizontal = 16.dp, vertical = 12.dp)
-    ) {
-        Column(modifier = Modifier.padding(10.dp)) {
-            if (attachments.isNotEmpty()) {
-                Row(
-                    modifier = Modifier
-                        .horizontalScroll(rememberScrollState())
-                        .padding(bottom = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    attachments.forEach { file ->
-                        AttachmentTile(file, onRemove = { attachments.remove(file) })
-                    }
-                }
-            }
-
-            BasicTextField(
-                value = text,
-                onValueChange = onTextChange,
-                textStyle = TextStyle(
-                    fontFamily = AppFont,
-                    fontSize = 16.sp,
-                    color = MaterialTheme.colorScheme.onSurface
-                ),
-                cursorBrush = SolidColor(Accent),
-                maxLines = 9,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 6.dp, vertical = 8.dp),
-                decorationBox = { innerTextField ->
-                    Box {
-                        if (text.isEmpty()) {
-                            Text(
-                                "Escribe un mensaje…",
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                fontSize = 16.sp
-                            )
+    Box(modifier = Modifier.fillMaxWidth()) {
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(28.dp),
+            shadowElevation = 4.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+        ) {
+            Column(modifier = Modifier.padding(10.dp)) {
+                if (attachments.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .horizontalScroll(rememberScrollState())
+                            .padding(bottom = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        attachments.forEach { file ->
+                            AttachmentTile(file, onRemove = { attachments.remove(file) })
                         }
-                        innerTextField()
                     }
                 }
-            )
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.padding(top = 6.dp)
-            ) {
-                Box {
+                BasicTextField(
+                    value = text,
+                    onValueChange = onTextChange,
+                    textStyle = TextStyle(
+                        fontFamily = AppFont,
+                        fontSize = 16.sp,
+                        color = MaterialTheme.colorScheme.onSurface
+                    ),
+                    cursorBrush = SolidColor(Accent),
+                    maxLines = 9,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 6.dp, vertical = 8.dp),
+                    decorationBox = { innerTextField ->
+                        Box {
+                            if (text.isEmpty()) {
+                                Text(
+                                    "Escribe un mensaje…",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 16.sp
+                                )
+                            }
+                            innerTextField()
+                        }
+                    }
+                )
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(top = 6.dp)
+                ) {
                     IconButton(
-                        onClick = { showAttach = true },
+                        onClick = {
+                            showModels = false
+                            showAttach = true
+                        },
                         modifier = Modifier.size(42.dp).background(chip, CircleShape)
                     ) {
                         Icon(Icons.Filled.Add, contentDescription = "Adjuntar")
                     }
-                    DropdownMenu(
-                        expanded = showAttach,
-                        onDismissRequest = { showAttach = false },
-                        shape = RoundedCornerShape(24.dp),
-                        containerColor = MaterialTheme.colorScheme.surface,
-                        properties = PopupProperties(focusable = false),
-                        modifier = Modifier.width(230.dp)
-                    ) {
-                        AttachItem("Cámara", Icons.Outlined.PhotoCamera) {
-                            showAttach = false
-                            runCatching { camera.launch(null) }
-                        }
-                        AttachItem("Fotos", Icons.Outlined.Photo) {
-                            showAttach = false
-                            runCatching {
-                                photos.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                )
-                            }
-                        }
-                        AttachItem("Archivos", Icons.Outlined.UploadFile) {
-                            showAttach = false
-                            runCatching { files.launch(arrayOf("*/*")) }
-                        }
-                    }
-                }
 
-                Box {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .height(42.dp)
                             .clip(CircleShape)
                             .background(chip)
-                            .clickable { showModels = true }
+                            .clickable {
+                                showAttach = false
+                                showModels = true
+                            }
                             .padding(horizontal = 16.dp)
                     ) {
                         Text(model, fontSize = 13.sp, maxLines = 1)
@@ -661,67 +775,97 @@ private fun InputBar(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    DropdownMenu(
-                        expanded = showModels,
-                        onDismissRequest = { showModels = false },
-                        shape = RoundedCornerShape(24.dp),
-                        containerColor = MaterialTheme.colorScheme.surface,
-                        properties = PopupProperties(focusable = false),
-                        modifier = Modifier.width(230.dp)
+
+                    Spacer(Modifier.weight(1f))
+
+                    IconButton(
+                        onClick = onSend,
+                        enabled = canSend,
+                        modifier = Modifier
+                            .size(42.dp)
+                            .background(
+                                MaterialTheme.colorScheme.onSurface.copy(alpha = if (canSend) 1f else 0.3f),
+                                CircleShape
+                            )
                     ) {
-                        listOf("OpenChat 1", "OpenChat 1 Mini").forEach { option ->
-                            ChoiceItem(option, option == model) {
-                                onModel(option)
-                                showModels = false
-                            }
-                        }
-                        HorizontalDivider(Modifier.padding(horizontal = 16.dp))
-                        listOf("Bajo", "Medio", "Alto").forEach { option ->
-                            ChoiceItem(option, option == effort) {
-                                onEffort(option)
-                                showModels = false
-                            }
-                        }
+                        Icon(
+                            Icons.Filled.ArrowUpward,
+                            contentDescription = "Enviar",
+                            tint = MaterialTheme.colorScheme.surface
+                        )
                     }
                 }
+            }
+        }
 
-                Spacer(Modifier.weight(1f))
-
-                IconButton(
-                    onClick = onSend,
-                    enabled = canSend,
-                    modifier = Modifier
-                        .size(42.dp)
-                        .background(
-                            MaterialTheme.colorScheme.onSurface.copy(alpha = if (canSend) 1f else 0.3f),
-                            CircleShape
+        if (showAttach) {
+            MenuCard(width = 220, onDismiss = { showAttach = false }) {
+                MenuRow("Cámara", icon = Icons.Outlined.PhotoCamera, onClick = {
+                    open("la cámara") {
+                        val dir = File(context.cacheDir, "camera").apply { mkdirs() }
+                        val file = File(dir, "foto_${System.currentTimeMillis()}.jpg")
+                        val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
+                        cameraUri = uri.toString()
+                        camera.launch(uri)
+                    }
+                })
+                MenuRow("Fotos", icon = Icons.Outlined.Photo, onClick = {
+                    open("las fotos") {
+                        photos.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
                         )
+                    }
+                })
+                MenuRow("Archivos", icon = Icons.Outlined.UploadFile, onClick = {
+                    open("los archivos") { files.launch(arrayOf("*/*")) }
+                })
+            }
+        }
+
+        if (showModels) {
+            MenuCard(width = 270, onDismiss = { showModels = false }) {
+                listOf(
+                    "OpenChat 1" to "Respuestas completas",
+                    "OpenChat 1 Mini" to "Más rápido"
+                ).forEach { (name, detail) ->
+                    MenuRow(name, subtitle = detail, selected = name == model, onClick = {
+                        onModel(name)
+                        showModels = false
+                    })
+                }
+                HorizontalDivider(Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+                Text(
+                    "Razonamiento",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 12.dp, bottom = 6.dp)
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.background, CircleShape)
+                        .padding(4.dp)
                 ) {
-                    Icon(
-                        Icons.Filled.ArrowUpward,
-                        contentDescription = "Enviar",
-                        tint = MaterialTheme.colorScheme.surface
-                    )
+                    listOf("Bajo", "Medio", "Alto").forEach { option ->
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(36.dp)
+                                .clip(CircleShape)
+                                .background(if (option == effort) Accent else Color.Transparent)
+                                .clickable { onEffort(option) }
+                        ) {
+                            Text(
+                                option,
+                                fontSize = 13.sp,
+                                color = if (option == effort) Color.White
+                                else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
                 }
             }
         }
     }
-}
-
-@Composable
-private fun AttachItem(label: String, icon: ImageVector, onClick: () -> Unit) {
-    DropdownMenuItem(
-        text = { Text(label) },
-        leadingIcon = { Icon(icon, contentDescription = null) },
-        onClick = onClick
-    )
-}
-
-@Composable
-private fun ChoiceItem(label: String, selected: Boolean, onClick: () -> Unit) {
-    DropdownMenuItem(
-        text = { Text(label) },
-        trailingIcon = { if (selected) Icon(Icons.Filled.Check, contentDescription = "Elegido") },
-        onClick = onClick
-    )
 }
