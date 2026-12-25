@@ -20,6 +20,8 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowDown
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.SelectAll
@@ -44,8 +46,11 @@ import android.widget.Toast
 import androidx.core.content.FileProvider
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -79,6 +84,7 @@ import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.VisibilityOff
@@ -152,7 +158,9 @@ private class Message(
     val role: String = "user",
     val id: Long = 0,
     /** Mensaje solo en pantalla (errores): no se guarda ni se envía a la API. */
-    val transient: Boolean = false
+    val transient: Boolean = false,
+    /** Pensamiento del modelo: se muestra atenuado, jamás entra en el historial enviado. */
+    val thinking: String = ""
 )
 
 private class Chat(
@@ -172,7 +180,7 @@ private fun StoredMessage.toUi(): Message {
         }
         Attachment(a.name, bitmap?.asImageBitmap(), a.mime, a.data)
     }
-    return Message(text, files, role, id)
+    return Message(text, files, role, id, thinking = thinking)
 }
 
 private fun slab(weight: FontWeight) = Font(
@@ -251,6 +259,7 @@ fun OpenChatScreen(onSettings: () -> Unit) {
     val attachments = remember { mutableStateListOf<Attachment>() }
     var model by remember { mutableStateOf(addedModels(context).firstOrNull()?.label ?: "Sin modelo") }
     var effort by remember { mutableStateOf("Medio") }
+    var safety by remember { mutableStateOf("Default") }
     var showSearch by remember { mutableStateOf(false) }
     var searchText by remember { mutableStateOf("") }
 
@@ -305,34 +314,88 @@ fun OpenChatScreen(onSettings: () -> Unit) {
      * nulo, esa respuesta se excluye del historial y solo se sustituye en la
      * DB cuando la nueva llega bien; si falla, la anterior queda intacta.
      */
-    fun launchRequest(chatId: Long, choice: ModelChoice, provider: Custom, replaceAssistantId: Long? = null) {
+    fun launchRequest(
+        chatId: Long, choice: ModelChoice, provider: Custom,
+        replaceAssistantId: Long? = null, safetyOff: Boolean = false
+    ) {
         sending = true
         scope.launch {
-            sending = true
-            try {
-                val history = currentMessages
-                    .filter { !it.transient && it.id != replaceAssistantId }
-                    .map { msg ->
-                        ChatPayloadMessage(
-                            msg.role, msg.text,
-                            msg.files.mapNotNull { it.data }
-                        )
-                    }
-                val answer = withContext(Dispatchers.IO) {
-                    chatCompletion(provider, choice.model.id, history)
+            // El historial SOLO lleva el texto final visible de cada turno:
+            // el pensamiento se guarda aparte y nunca se reenvia como contexto.
+            val history = currentMessages
+                .filter { !it.transient && it.id != replaceAssistantId }
+                .map { msg ->
+                    ChatPayloadMessage(
+                        msg.role, msg.text,
+                        msg.files.mapNotNull { it.data }
+                    )
                 }
+            val partial = Message("", emptyList(), "assistant", 0, transient = true)
+            currentMessages.add(partial)
+            val partialIndex = currentMessages.lastIndex
+            val answerBuilder = StringBuilder()
+            val thinkingBuilder = StringBuilder()
+            fun publish() {
+                if (partialIndex in currentMessages.indices &&
+                    currentMessages[partialIndex].transient
+                ) {
+                    currentMessages[partialIndex] = Message(
+                        answerBuilder.toString(), emptyList(), "assistant", 0,
+                        transient = true, thinking = thinkingBuilder.toString()
+                    )
+                }
+            }
+            fun removePartial() {
+                if (partialIndex in currentMessages.indices &&
+                    currentMessages[partialIndex].transient &&
+                    currentMessages[partialIndex].role == "assistant"
+                ) {
+                    currentMessages.removeAt(partialIndex)
+                }
+            }
+            try {
+                streamChatCompletion(provider, choice.model.id, history, safetyOff).collect { chunk ->
+                    when (chunk) {
+                        is StreamChunk.Thinking -> {
+                            thinkingBuilder.append(chunk.text)
+                            publish()
+                        }
+                        is StreamChunk.Text -> {
+                            answerBuilder.append(chunk.text)
+                            publish()
+                            if (!listState.canScrollForward) {
+                                runCatching { listState.scrollToItem(currentMessages.lastIndex) }
+                            }
+                        }
+                    }
+                }
+                if (answerBuilder.isBlank()) {
+                    throw IllegalStateException("Respuesta vacía del proveedor")
+                }
+                val answer = answerBuilder.toString()
+                val thinking = thinkingBuilder.toString()
                 if (replaceAssistantId != null) {
-                    val newId = db.replaceAssistantMessage(chatId, replaceAssistantId, answer)
+                    removePartial()
+                    val newId = db.replaceAssistantMessage(chatId, replaceAssistantId, answer, thinking)
                     val index = currentMessages.indexOfFirst { it.id == replaceAssistantId }
                     if (index >= 0) {
-                        currentMessages[index] = Message(answer, emptyList(), "assistant", newId)
+                        currentMessages[index] = Message(
+                            answer, emptyList(), "assistant", newId, thinking = thinking
+                        )
                     }
                 } else {
-                    val assistantId = db.insertMessage(chatId, "assistant", answer, emptyList())
-                    currentMessages.add(Message(answer, emptyList(), "assistant", assistantId))
+                    val newId = db.insertMessage(
+                        chatId, "assistant", answer, emptyList(), thinking
+                    )
+                    if (partialIndex in currentMessages.indices) {
+                        currentMessages[partialIndex] = Message(
+                            answer, emptyList(), "assistant", newId, thinking = thinking
+                        )
+                    }
                 }
                 refreshChats()
             } catch (e: Exception) {
+                removePartial()
                 currentMessages.add(
                     Message(
                         "Error al conectar con ${provider.name}: ${e.message ?: e.javaClass.simpleName}",
@@ -341,7 +404,7 @@ fun OpenChatScreen(onSettings: () -> Unit) {
                 )
             } finally {
                 sending = false
-                if (currentMessages.isNotEmpty()) {
+                if (currentMessages.isNotEmpty() && !listState.canScrollForward) {
                     runCatching { listState.animateScrollToItem(currentMessages.lastIndex) }
                 }
             }
@@ -370,7 +433,10 @@ fun OpenChatScreen(onSettings: () -> Unit) {
             attachments.clear()
             resetSearch()
             refreshChats()
-            launchRequest(chatId, choice, provider)
+            launchRequest(
+                chatId, choice, provider,
+                safetyOff = safety == "OFF" && isGoogleProvider(provider)
+            )
         }
     }
 
@@ -394,7 +460,10 @@ fun OpenChatScreen(onSettings: () -> Unit) {
         editing = null
         resetSearch()
         refreshChats()
-        launchRequest(chatId, choice, provider)
+        launchRequest(
+            chatId, choice, provider,
+            safetyOff = safety == "OFF" && isGoogleProvider(provider)
+        )
     }
 
     /** Regenera la última respuesta real del asistente (ver launchRequest). */
@@ -405,7 +474,11 @@ fun OpenChatScreen(onSettings: () -> Unit) {
         if (lastReal.role != "assistant") return
         val (choice, provider) = resolveModel() ?: return
         currentMessages.removeAll { it.transient }
-        launchRequest(chatId, choice, provider, replaceAssistantId = lastReal.id)
+        launchRequest(
+            chatId, choice, provider,
+            replaceAssistantId = lastReal.id,
+            safetyOff = safety == "OFF" && isGoogleProvider(provider)
+        )
     }
 
     // Solo se puede regenerar si la ultima respuesta real es del asistente.
@@ -485,6 +558,8 @@ fun OpenChatScreen(onSettings: () -> Unit) {
                     onModel = { model = it },
                     effort = effort,
                     onEffort = { effort = it },
+                    safety = safety,
+                    onSafety = { safety = it },
                     sending = sending,
                     onOpenSettings = onSettings,
                     onSend = { send() }
@@ -702,6 +777,17 @@ private fun SidePanel(
 private fun CodeBox(code: String, language: String?, highlights: Highlights.Builder) {
     val context = LocalContext.current
     val scheme = MaterialTheme.colorScheme
+    // Mas de 30 lineas: se muestra solo el principio y un boton para desplegar.
+    var expanded by remember { mutableStateOf(false) }
+    val lineCount = remember(code) {
+        if (code.isEmpty()) 0 else code.count { it == '\n' } + if (code.endsWith("\n")) 0 else 1
+    }
+    val collapsible = lineCount > 30
+    val shownCode = if (collapsible && !expanded) {
+        code.lineSequence().take(30).joinToString("\n")
+    } else {
+        code
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -737,7 +823,27 @@ private fun CodeBox(code: String, language: String?, highlights: Highlights.Buil
                 )
             }
         }
-        MarkdownHighlightedCode(code, language, highlights)
+        MarkdownHighlightedCode(shownCode, language, highlights)
+        if (collapsible) {
+            TextButton(
+                onClick = { expanded = !expanded },
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                modifier = Modifier.align(Alignment.CenterHorizontally)
+            ) {
+                Icon(
+                    if (expanded) Icons.AutoMirrored.Filled.KeyboardArrowUp
+                    else Icons.AutoMirrored.Filled.KeyboardArrowDown,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    if (expanded) "Mostrar menos"
+                    else "Mostrar todo el código ($lineCount líneas)",
+                    fontSize = 12.sp
+                )
+            }
+        }
     }
 }
 
@@ -836,6 +942,18 @@ private fun MessageBubble(
     val context = LocalContext.current
     var menuOpen by remember { mutableStateOf(false) }
     var menuPoint by remember { mutableStateOf(Offset.Zero) }
+    // Pensamiento: abierto solo mientras aun no llega la respuesta; al llegar
+    // el primer texto se retrae solo (una vez) a la etiqueta "Pensado".
+    var thinkingExpanded by remember {
+        mutableStateOf(message.id == 0L && message.text.isEmpty())
+    }
+    var autoCollapsed by remember { mutableStateOf(false) }
+    LaunchedEffect(message.text) {
+        if (message.text.isNotEmpty() && !autoCollapsed) {
+            thinkingExpanded = false
+            autoCollapsed = true
+        }
+    }
 
     fun copyMessage() {
         val clip = ClipData.newPlainText("Mensaje", message.text)
@@ -853,6 +971,68 @@ private fun MessageBubble(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 message.files.forEach { AttachmentTile(it, onRemove = null) }
+            }
+        }
+        if (!mine && message.thinking.isNotBlank()) {
+            val tint = MaterialTheme.colorScheme.onSurface
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(tint.copy(alpha = 0.05f))
+                        .clickable { thinkingExpanded = !thinkingExpanded }
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                ) {
+                    Icon(
+                        Icons.Outlined.AutoAwesome,
+                        contentDescription = null,
+                        modifier = Modifier.size(13.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        when {
+                            thinkingExpanded && message.text.isEmpty() -> "Pensando…"
+                            thinkingExpanded -> "Pensamiento"
+                            else -> "Pensado"
+                        },
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f)
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Icon(
+                        if (thinkingExpanded) Icons.AutoMirrored.Filled.KeyboardArrowUp
+                        else Icons.AutoMirrored.Filled.KeyboardArrowDown,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
+                    )
+                }
+                AnimatedVisibility(
+                    visible = thinkingExpanded,
+                    enter = expandVertically() + fadeIn(),
+                    exit = shrinkVertically() + fadeOut()
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(tint.copy(alpha = 0.05f))
+                            .padding(12.dp)
+                    ) {
+                        Text(
+                            text = message.thinking,
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp,
+                            fontStyle = FontStyle.Italic,
+                            color = tint.copy(alpha = 0.55f)
+                        )
+                    }
+                }
             }
         }
         if (message.text.isNotEmpty()) {
@@ -1186,6 +1366,8 @@ private fun InputBar(
     onModel: (String) -> Unit,
     effort: String,
     onEffort: (String) -> Unit,
+    safety: String = "Default",
+    onSafety: (String) -> Unit = {},
     sending: Boolean = false,
     onOpenSettings: () -> Unit = {},
     onSend: () -> Unit
@@ -1196,6 +1378,9 @@ private fun InputBar(
     var showModels by remember { mutableStateOf(false) }
     val added = remember(showModels, showAttach) { addedModels(context) }
     val caps = added.find { it.label == model }?.model
+    // El control de seguridad solo aplica a modelos Google/Gemini/Gemma.
+    val isGoogleModel = (added.find { it.label == model }?.provider.orEmpty() + " " + model)
+        .lowercase().let { it.contains("google") || it.contains("gemini") || it.contains("gemma") }
 
     fun unsupported() {
         showAttach = false
@@ -1393,6 +1578,46 @@ private fun InputBar(
                     if (caps?.files == false) return@MenuRow unsupported()
                     open("los archivos") { files.launch(arrayOf("*/*")) }
                 })
+                if (isGoogleModel) {
+                    HorizontalDivider(Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+                    Text(
+                        "Seguridad",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 12.dp, bottom = 6.dp)
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.background, CircleShape)
+                            .padding(4.dp)
+                    ) {
+                        listOf("Default", "OFF").forEach { option ->
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(36.dp)
+                                    .clip(CircleShape)
+                                    .background(if (safety == option) Accent else Color.Transparent)
+                                    .clickable { onSafety(option) }
+                            ) {
+                                Text(
+                                    option,
+                                    fontSize = 13.sp,
+                                    color = if (safety == option) Color.White
+                                    else MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        if (safety == "OFF") "Sin bloqueos (BLOCK_NONE)" else "Ajustes del proveedor",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 12.dp, top = 6.dp)
+                    )
+                }
             }
         }
 

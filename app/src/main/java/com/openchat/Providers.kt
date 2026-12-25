@@ -46,6 +46,9 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -303,6 +306,132 @@ private fun contentToText(node: Any?): String = when (node) {
     else -> ""
 }
 
+/** Conexión POST al endpoint del proveedor, con su autenticación según el tipo. */
+private fun openChatConnection(p: Custom, url: URL): HttpURLConnection {
+    val connection = url.openConnection() as HttpURLConnection
+    connection.connectTimeout = 15000
+    connection.readTimeout = 120000
+    connection.instanceFollowRedirects = false
+    connection.doOutput = true
+    connection.setRequestProperty("Content-Type", "application/json")
+    if (p.kind == ApiKind.Anthropic) {
+        connection.setRequestProperty("x-api-key", p.key.trim())
+        connection.setRequestProperty("anthropic-version", "2023-06-01")
+    } else {
+        connection.setRequestProperty("Authorization", "Bearer " + p.key.trim())
+    }
+    return connection
+}
+
+/**
+ * Cuerpo de la petición según el tipo de API. El historial solo lleva el
+ * texto final visible de cada turno (nunca el pensamiento del modelo),
+ * así el contexto reenviado no gasta tokens de razonamiento.
+ */
+/** Google/Gemini/Gemma: por URL del endpoint o por el nombre del proveedor. */
+internal fun isGoogleProvider(p: Custom): Boolean {
+    val haystack = (p.baseUrl + " " + p.name).lowercase()
+    return haystack.contains("google") || haystack.contains("gemini") ||
+        haystack.contains("gemma") || haystack.contains("generativelanguage")
+}
+
+private fun buildChatBody(
+    p: Custom, modelId: String, history: List<ChatPayloadMessage>, stream: Boolean,
+    safetyOff: Boolean = false
+): JSONObject {
+    val body = JSONObject().put("model", modelId.trim())
+    if (stream) body.put("stream", true)
+    when (p.kind) {
+        ApiKind.Anthropic -> {
+            body.put("max_tokens", 2048)
+            body.put("messages", JSONArray().apply {
+                history.filter { it.role == "user" || it.role == "assistant" }.forEach { msg ->
+                    val content: Any = if (msg.images.isEmpty()) {
+                        msg.text
+                    } else {
+                        JSONArray().apply {
+                            msg.images.forEach { img ->
+                                put(JSONObject()
+                                    .put("type", "image")
+                                    .put("source", JSONObject()
+                                        .put("type", "base64")
+                                        .put("media_type", "image/jpeg")
+                                        .put("data", img)))
+                            }
+                            if (msg.text.isNotBlank()) put(JSONObject().put("type", "text").put("text", msg.text))
+                        }
+                    }
+                    put(JSONObject().put("role", msg.role).put("content", content))
+                }
+            })
+        }
+        ApiKind.Responses -> {
+            body.put("input", JSONArray().apply {
+                history.forEach { msg ->
+                    val content = JSONArray().apply {
+                        if (msg.text.isNotBlank()) put(JSONObject().put("type", "input_text").put("text", msg.text))
+                        msg.images.forEach { img ->
+                            put(JSONObject()
+                                .put("type", "input_image")
+                                .put("image_url", "data:image/jpeg;base64,$img"))
+                        }
+                    }
+                    put(JSONObject().put("role", msg.role).put("content", content))
+                }
+            })
+        }
+        ApiKind.OpenAi -> {
+            body.put("messages", JSONArray().apply {
+                history.forEach { msg ->
+                    val content: Any = if (msg.images.isEmpty()) {
+                        msg.text
+                    } else {
+                        JSONArray().apply {
+                            if (msg.text.isNotBlank()) put(JSONObject().put("type", "text").put("text", msg.text))
+                            msg.images.forEach { img ->
+                                put(JSONObject()
+                                    .put("type", "image_url")
+                                    .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$img")))
+                            }
+                        }
+                    }
+                    put(JSONObject().put("role", msg.role).put("content", content))
+                }
+            })
+        }
+    }
+    // En streaming pedimos ver el pensamiento cuando el proveedor lo trae
+    // apagado por defecto (resumen en Responses; thought summaries en Gemini).
+    if (stream && p.kind == ApiKind.Responses) {
+        body.put("reasoning", JSONObject().put("summary", "auto"))
+    }
+    if (p.kind == ApiKind.OpenAi && isGoogleProvider(p)) {
+        val google = JSONObject()
+        if (stream) {
+            google.put("thinking_config", JSONObject().put("include_thoughts", true))
+        }
+        if (safetyOff) {
+            // Safety Settings en OFF: sin bloqueos (BLOCK_NONE en todas las categorias).
+            google.put("safety_settings", JSONArray().apply {
+                listOf(
+                    "HARM_CATEGORY_HARASSMENT",
+                    "HARM_CATEGORY_HATE_SPEECH",
+                    "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+                    "HARM_CATEGORY_DANGEROUS_CONTENT"
+                ).forEach { category ->
+                    put(JSONObject()
+                        .put("category", category)
+                        .put("threshold", "BLOCK_NONE"))
+                }
+            })
+        }
+        if (google.length() > 0) {
+            body.put("extra_body", JSONObject().put("google", google))
+        }
+    }
+    return body
+}
+
 /**
  * Llamada real de chat contra el proveedor. Sin streaming: devuelve el texto
  * completo de la respuesta o lanza una excepción con el detalle del error.
@@ -310,80 +439,9 @@ private fun contentToText(node: Any?): String = when (node) {
  */
 internal fun chatCompletion(p: Custom, modelId: String, history: List<ChatPayloadMessage>): String {
     val url = URL(p.baseUrl.trim().trimEnd('/') + p.path.trim())
-    val connection = url.openConnection() as HttpURLConnection
+    val connection = openChatConnection(p, url)
     try {
-        connection.connectTimeout = 15000
-        connection.readTimeout = 120000
-        connection.instanceFollowRedirects = false
-        connection.doOutput = true
-        connection.setRequestProperty("Content-Type", "application/json")
-        if (p.kind == ApiKind.Anthropic) {
-            connection.setRequestProperty("x-api-key", p.key.trim())
-            connection.setRequestProperty("anthropic-version", "2023-06-01")
-        } else {
-            connection.setRequestProperty("Authorization", "Bearer " + p.key.trim())
-        }
-
-        val body = JSONObject().put("model", modelId.trim())
-        when (p.kind) {
-            ApiKind.Anthropic -> {
-                body.put("max_tokens", 2048)
-                body.put("messages", JSONArray().apply {
-                    history.filter { it.role == "user" || it.role == "assistant" }.forEach { msg ->
-                        val content: Any = if (msg.images.isEmpty()) {
-                            msg.text
-                        } else {
-                            JSONArray().apply {
-                                msg.images.forEach { img ->
-                                    put(JSONObject()
-                                        .put("type", "image")
-                                        .put("source", JSONObject()
-                                            .put("type", "base64")
-                                            .put("media_type", "image/jpeg")
-                                            .put("data", img)))
-                                }
-                                if (msg.text.isNotBlank()) put(JSONObject().put("type", "text").put("text", msg.text))
-                            }
-                        }
-                        put(JSONObject().put("role", msg.role).put("content", content))
-                    }
-                })
-            }
-            ApiKind.Responses -> {
-                body.put("input", JSONArray().apply {
-                    history.forEach { msg ->
-                        val content = JSONArray().apply {
-                            if (msg.text.isNotBlank()) put(JSONObject().put("type", "input_text").put("text", msg.text))
-                            msg.images.forEach { img ->
-                                put(JSONObject()
-                                    .put("type", "input_image")
-                                    .put("image_url", "data:image/jpeg;base64,$img"))
-                            }
-                        }
-                        put(JSONObject().put("role", msg.role).put("content", content))
-                    }
-                })
-            }
-            ApiKind.OpenAi -> {
-                body.put("messages", JSONArray().apply {
-                    history.forEach { msg ->
-                        val content: Any = if (msg.images.isEmpty()) {
-                            msg.text
-                        } else {
-                            JSONArray().apply {
-                                if (msg.text.isNotBlank()) put(JSONObject().put("type", "text").put("text", msg.text))
-                                msg.images.forEach { img ->
-                                    put(JSONObject()
-                                        .put("type", "image_url")
-                                        .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$img")))
-                                }
-                            }
-                        }
-                        put(JSONObject().put("role", msg.role).put("content", content))
-                    }
-                })
-            }
-        }
+        val body = buildChatBody(p, modelId, history, stream = false)
         connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
 
         val code = connection.responseCode
@@ -409,6 +467,160 @@ internal fun chatCompletion(p: Custom, modelId: String, history: List<ChatPayloa
     } finally {
         connection.disconnect()
     }
+}
+
+/** Fragmento emitido durante el streaming: pensamiento del modelo o respuesta final. */
+internal sealed interface StreamChunk {
+    data class Thinking(val text: String) : StreamChunk
+    data class Text(val text: String) : StreamChunk
+}
+
+/**
+ * Interpreta un evento SSE (`data: {...}`) según el tipo de API:
+ * - OpenAI/DeepSeek/Gemini (compatible): `delta.reasoning_content` (DeepSeek y
+ *   resúmenes de pensamiento de Gemini), `delta.reasoning` (otros compatibles
+ *   tipo OpenRouter) y `delta.thinking`; el texto va en `delta.content`. En
+ *   Gemini/Vertex algunos chunks marcan el pensamiento con
+ *   `delta.extra_content.google.thought=true` aunque venga como content.
+ * - Anthropic: `content_block_delta` con `thinking_delta` / `text_delta`
+ *   (`signature_delta` se ignora: no es texto legible).
+ * - Responses: `response.output_text.delta` para la respuesta y
+ *   `response.reasoning_summary_text.delta` / `response.reasoning_text.delta`
+ *   para el razonamiento (los ítems reasoning cifrados nunca se muestran).
+ */
+private fun parseStreamChunks(kind: ApiKind, data: String): List<StreamChunk> {
+    val root = runCatching { JSONObject(data) }.getOrNull() ?: return emptyList()
+    val out = mutableListOf<StreamChunk>()
+    when (kind) {
+        ApiKind.Anthropic -> {
+            when (root.optString("type")) {
+                "error" -> throw IllegalStateException(
+                    root.optJSONObject("error")?.optString("message")?.ifBlank { null }
+                        ?: "Error de streaming de Anthropic"
+                )
+                "content_block_delta" -> {
+                    val delta = root.optJSONObject("delta") ?: return emptyList()
+                    when (delta.optString("type")) {
+                        "thinking_delta" -> delta.optString("thinking")
+                            .takeIf { it.isNotEmpty() }?.let { out += StreamChunk.Thinking(it) }
+                        "text_delta" -> delta.optString("text")
+                            .takeIf { it.isNotEmpty() }?.let { out += StreamChunk.Text(it) }
+                    }
+                }
+            }
+        }
+        ApiKind.Responses -> {
+            fun deltaText(): String = root.optString("delta")
+            when (root.optString("type")) {
+                "response.output_text.delta" -> deltaText()
+                    .takeIf { it.isNotEmpty() }?.let { out += StreamChunk.Text(it) }
+                "response.reasoning_summary_text.delta",
+                "response.reasoning_text.delta" -> deltaText()
+                    .takeIf { it.isNotEmpty() }?.let { out += StreamChunk.Thinking(it) }
+                "response.error", "error" -> throw IllegalStateException(
+                    root.optJSONObject("error")?.optString("message")?.ifBlank { null }
+                        ?: "Error de streaming (Responses)"
+                )
+            }
+        }
+        ApiKind.OpenAi -> {
+            val delta = root.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta")
+                ?: return emptyList()
+            // Cada proveedor lo llama distinto: reasoning_content (DeepSeek,
+            // Gemini, Qwen, xAI), reasoning (OpenRouter, Groq), thinking,
+            // thought, thinking_content... Se aceptan todas las etiquetas.
+            val seen = mutableSetOf<String>()
+            fun addThinking(text: String) {
+                if (text.isNotEmpty() && seen.add(text)) out += StreamChunk.Thinking(text)
+            }
+            listOf("reasoning_content", "reasoning", "thinking", "thought", "thinking_content", "reasoning_text")
+                .forEach { key -> delta.optString(key).let { addThinking(it) } }
+            // OpenRouter: reasoning_details[] solo si no vino ya el texto plano.
+            if (out.isEmpty()) {
+                val details = delta.optJSONArray("reasoning_details")
+                if (details != null) {
+                    for (i in 0 until details.length()) {
+                        val part = details.optJSONObject(i) ?: continue
+                        addThinking(part.optString("text"))
+                    }
+                }
+            }
+            val isThought = delta.optJSONObject("extra_content")
+                ?.optJSONObject("google")?.optBoolean("thought") == true
+            when (val node = delta.opt("content")) {
+                is String -> if (node.isNotEmpty()) {
+                    out += if (isThought) StreamChunk.Thinking(node) else StreamChunk.Text(node)
+                }
+                is JSONArray -> {
+                    // Partes tipadas (p. ej. Mistral): thinking[] y text[] mezclados.
+                    for (i in 0 until node.length()) {
+                        val part = node.optJSONObject(i) ?: continue
+                        when (part.optString("type")) {
+                            "thinking" -> {
+                                part.optString("thinking").let { addThinking(it) }
+                                val nested = part.optJSONArray("thinking")
+                                if (nested != null) {
+                                    for (j in 0 until nested.length()) {
+                                        val inner = nested.optJSONObject(j)
+                                        addThinking(inner?.optString("text").orEmpty())
+                                    }
+                                }
+                                if (part.optString("thinking").isEmpty() && nested == null) {
+                                    addThinking(part.optString("text"))
+                                }
+                            }
+                            else -> {
+                                val text = contentToText(part)
+                                if (text.isNotEmpty()) {
+                                    out += if (isThought) StreamChunk.Thinking(text)
+                                    else StreamChunk.Text(text)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
+/**
+ * Streaming real por tokens (SSE) contra el proveedor. Emite los fragmentos
+ * de pensamiento y de respuesta tal como llegan; la respuesta completa se
+ * reconstruye en el llamador y es lo único que entra luego en el historial.
+ */
+internal fun streamChatCompletion(
+    p: Custom, modelId: String, history: List<ChatPayloadMessage>, safetyOff: Boolean = false
+): Flow<StreamChunk> = callbackFlow {
+    val url = URL(p.baseUrl.trim().trimEnd('/') + p.path.trim())
+    val connection = openChatConnection(p, url)
+    launch(Dispatchers.IO) {
+        try {
+            val body = buildChatBody(p, modelId, history, stream = true, safetyOff = safetyOff)
+            connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            val code = connection.responseCode
+            if (code !in 200..299) {
+                val detail = connection.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                throw IllegalStateException("HTTP $code: " + detail.take(500))
+            }
+            connection.inputStream.bufferedReader().useLines { lines ->
+                lines.forEach { raw ->
+                    val line = raw.trim()
+                    if (!line.startsWith("data:")) return@forEach
+                    val data = line.removePrefix("data:").trim()
+                    if (data.isEmpty() || data == "[DONE]") return@forEach
+                    parseStreamChunks(p.kind, data).forEach { trySend(it) }
+                }
+            }
+            close()
+        } catch (e: Exception) {
+            close(e)
+        } finally {
+            connection.disconnect()
+        }
+    }
+    awaitClose { connection.disconnect() }
 }
 
 @Composable

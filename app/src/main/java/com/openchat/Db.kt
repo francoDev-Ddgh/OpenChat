@@ -17,7 +17,9 @@ internal data class StoredMessage(
     val chatId: Long,
     val role: String,
     val text: String,
-    val attachments: List<StoredAttachment>
+    val attachments: List<StoredAttachment>,
+    /** Pensamiento del modelo (solo lectura en UI; nunca se envía como contexto). */
+    val thinking: String = ""
 )
 
 /**
@@ -25,7 +27,7 @@ internal data class StoredMessage(
  * modelos de cada proveedor, chats y mensajes.
  */
 internal class OpenChatDb private constructor(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, "openchat.db", null, 1) {
+    SQLiteOpenHelper(context.applicationContext, "openchat.db", null, 2) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -51,6 +53,7 @@ internal class OpenChatDb private constructor(context: Context) :
             """CREATE TABLE messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL,
                 role TEXT NOT NULL, text TEXT NOT NULL, attachments TEXT NOT NULL,
+                thinking TEXT NOT NULL DEFAULT '',
                 created_at INTEGER NOT NULL,
                 FOREIGN KEY (chat_id) REFERENCES chats(id) ON DELETE CASCADE)"""
         )
@@ -58,11 +61,16 @@ internal class OpenChatDb private constructor(context: Context) :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        db.execSQL("DROP TABLE IF EXISTS messages")
-        db.execSQL("DROP TABLE IF EXISTS chats")
-        db.execSQL("DROP TABLE IF EXISTS models")
-        db.execSQL("DROP TABLE IF EXISTS providers")
-        onCreate(db)
+        if (oldVersion < 2) {
+            // v2: pensamiento del modelo guardado aparte del texto (nunca contexto).
+            db.execSQL("ALTER TABLE messages ADD COLUMN thinking TEXT NOT NULL DEFAULT ''")
+        } else {
+            db.execSQL("DROP TABLE IF EXISTS messages")
+            db.execSQL("DROP TABLE IF EXISTS chats")
+            db.execSQL("DROP TABLE IF EXISTS models")
+            db.execSQL("DROP TABLE IF EXISTS providers")
+            onCreate(db)
+        }
     }
 
     override fun onOpen(db: SQLiteDatabase) {
@@ -168,10 +176,12 @@ internal class OpenChatDb private constructor(context: Context) :
         readableDatabase.query(
             "messages", null, "chat_id=?", arrayOf(chatId.toString()), null, null, "id"
         ).use { c ->
+            val thinkingIdx = c.getColumnIndex("thinking")
             while (c.moveToNext()) {
                 out += StoredMessage(
                     id = c.getLong(0), chatId = chatId, role = c.getString(2),
-                    text = c.getString(3), attachments = parseAttachments(c.getString(4))
+                    text = c.getString(3), attachments = parseAttachments(c.getString(4)),
+                    thinking = if (thinkingIdx >= 0) c.getString(thinkingIdx).orEmpty() else ""
                 )
             }
         }
@@ -179,14 +189,16 @@ internal class OpenChatDb private constructor(context: Context) :
     }
 
     fun insertMessage(
-        chatId: Long, role: String, text: String, attachments: List<StoredAttachment>
+        chatId: Long, role: String, text: String, attachments: List<StoredAttachment>,
+        thinking: String = ""
     ): Long {
         val now = System.currentTimeMillis()
         writableDatabase.beginTransaction()
         try {
             val id = writableDatabase.insert("messages", null, ContentValues().apply {
                 put("chat_id", chatId); put("role", role); put("text", text)
-                put("attachments", attachmentsToJson(attachments).toString()); put("created_at", now)
+                put("attachments", attachmentsToJson(attachments).toString())
+                put("thinking", thinking); put("created_at", now)
             })
             writableDatabase.update(
                 "chats", ContentValues().apply { put("updated_at", now) },
@@ -232,7 +244,9 @@ internal class OpenChatDb private constructor(context: Context) :
      * (borra la anterior e inserta la nueva). Se llama solo tras recibir
      * la respuesta nueva, así un fallo de red no pierde la anterior.
      */
-    fun replaceAssistantMessage(chatId: Long, oldId: Long, newText: String): Long {
+    fun replaceAssistantMessage(
+        chatId: Long, oldId: Long, newText: String, newThinking: String = ""
+    ): Long {
         writableDatabase.beginTransaction()
         try {
             writableDatabase.delete(
@@ -242,7 +256,7 @@ internal class OpenChatDb private constructor(context: Context) :
             val now = System.currentTimeMillis()
             val id = writableDatabase.insert("messages", null, ContentValues().apply {
                 put("chat_id", chatId); put("role", "assistant"); put("text", newText)
-                put("attachments", "[]"); put("created_at", now)
+                put("attachments", "[]"); put("thinking", newThinking); put("created_at", now)
             })
             writableDatabase.update(
                 "chats", ContentValues().apply { put("updated_at", now) },
