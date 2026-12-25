@@ -22,6 +22,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.SelectAll
@@ -45,11 +46,16 @@ import android.util.Base64
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.verticalScroll
@@ -251,6 +257,16 @@ fun OpenChatScreen(onSettings: () -> Unit) {
     var hidden by remember { mutableStateOf(false) }
     var oldestFirst by remember { mutableStateOf(false) }
     var sending by remember { mutableStateOf(false) }
+    // Auto-scroll del streaming: sigue el final hasta que el usuario se
+    // desplaza manualmente hacia arriba; al volver al final se reactiva.
+    var stickToBottom by remember { mutableStateOf(true) }
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.canScrollForward to listState.isScrollInProgress }
+            .collect { (forward, inProgress) ->
+                if (inProgress && forward) stickToBottom = false
+                else if (!forward) stickToBottom = true
+            }
+    }
     var selectingId by remember { mutableStateOf<Long?>(null) }
     var editing by remember { mutableStateOf<Message?>(null) }
     var editText by remember { mutableStateOf("") }
@@ -320,6 +336,7 @@ fun OpenChatScreen(onSettings: () -> Unit) {
         effort: String = "Medio"
     ) {
         sending = true
+        stickToBottom = true
         scope.launch {
             // El historial SOLO lleva el texto final visible de cada turno:
             // el pensamiento se guarda aparte y nunca se reenvia como contexto.
@@ -334,6 +351,9 @@ fun OpenChatScreen(onSettings: () -> Unit) {
             val partial = Message("", emptyList(), "assistant", 0, transient = true)
             currentMessages.add(partial)
             val partialIndex = currentMessages.lastIndex
+            if (stickToBottom) {
+                runCatching { listState.scrollToItem(partialIndex) }
+            }
             val answerBuilder = StringBuilder()
             val thinkingBuilder = StringBuilder()
             fun publish() {
@@ -360,11 +380,14 @@ fun OpenChatScreen(onSettings: () -> Unit) {
                         is StreamChunk.Thinking -> {
                             thinkingBuilder.append(chunk.text)
                             publish()
+                            if (stickToBottom) {
+                                runCatching { listState.scrollToItem(currentMessages.lastIndex) }
+                            }
                         }
                         is StreamChunk.Text -> {
                             answerBuilder.append(chunk.text)
                             publish()
-                            if (!listState.canScrollForward) {
+                            if (stickToBottom) {
                                 runCatching { listState.scrollToItem(currentMessages.lastIndex) }
                             }
                         }
@@ -405,7 +428,7 @@ fun OpenChatScreen(onSettings: () -> Unit) {
                 )
             } finally {
                 sending = false
-                if (currentMessages.isNotEmpty() && !listState.canScrollForward) {
+                if (currentMessages.isNotEmpty() && stickToBottom) {
                     runCatching { listState.animateScrollToItem(currentMessages.lastIndex) }
                 }
             }
@@ -417,6 +440,8 @@ fun OpenChatScreen(onSettings: () -> Unit) {
         if ((text.isEmpty() && attachments.isEmpty()) || sending) return
         val sentFiles = attachments.toList()
         val (choice, provider) = resolveModel() ?: return
+        // Al enviar, el teclado se retira automaticamente.
+        focus.clearFocus()
 
         scope.launch {
             val chatId = when {
@@ -626,6 +651,46 @@ fun OpenChatScreen(onSettings: () -> Unit) {
                             }
                         }
                     }
+                    // Boton circular para bajar hasta el final de un vistazo.
+                    AnimatedVisibility(
+                        visible = listState.canScrollForward && visibleMessages.isNotEmpty(),
+                        enter = fadeIn(animationSpec = tween(180)) + scaleIn(
+                            initialScale = 0.8f,
+                            animationSpec = spring(
+                                dampingRatio = 0.85f,
+                                stiffness = Spring.StiffnessMediumLow
+                            )
+                        ),
+                        exit = fadeOut(animationSpec = tween(140)) + scaleOut(
+                            targetScale = 0.8f,
+                            animationSpec = tween(140)
+                        ),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 12.dp)
+                    ) {
+                        Surface(
+                            onClick = {
+                                stickToBottom = true
+                                scope.launch {
+                                    runCatching {
+                                        listState.animateScrollToItem(visibleMessages.lastIndex)
+                                    }
+                                }
+                            },
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surface,
+                            shadowElevation = 6.dp,
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    Icons.Filled.ArrowDownward,
+                                    contentDescription = "Bajar al final del chat"
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -795,6 +860,7 @@ private fun CodeBox(code: String, language: String?, highlights: Highlights.Buil
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .animateContentSize(animationSpec = tween(260))
             .padding(vertical = 8.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(scheme.onSurface.copy(alpha = 0.08f))
@@ -1018,8 +1084,12 @@ private fun MessageBubble(
                 }
                 AnimatedVisibility(
                     visible = thinkingExpanded,
-                    enter = expandVertically() + fadeIn(),
-                    exit = shrinkVertically() + fadeOut()
+                    enter = expandVertically(
+                        animationSpec = tween(280)
+                    ) + fadeIn(animationSpec = tween(200)),
+                    exit = shrinkVertically(
+                        animationSpec = tween(240)
+                    ) + fadeOut(animationSpec = tween(160))
                 ) {
                     Box(
                         modifier = Modifier
@@ -1158,22 +1228,35 @@ private fun MessageActionPopup(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val provider = remember(point) { AtPointProvider(point) }
+    val visible = remember(point) { MutableTransitionState(false) }.apply { targetState = true }
     Popup(
         popupPositionProvider = provider,
         onDismissRequest = onDismiss,
         properties = PopupProperties(focusable = true)
     ) {
-        Surface(
-            color = MaterialTheme.colorScheme.surface,
-            shape = RoundedCornerShape(26.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f)),
-            shadowElevation = 12.dp,
-            modifier = Modifier.width(240.dp).padding(6.dp)
-        ) {
-            Column(
-                modifier = Modifier.padding(8.dp),
-                content = content
+        AnimatedVisibility(
+            visibleState = visible,
+            enter = fadeIn(animationSpec = tween(160)) + scaleIn(
+                initialScale = 0.85f,
+                transformOrigin = TransformOrigin(0f, 0f),
+                animationSpec = spring(
+                    dampingRatio = 0.85f,
+                    stiffness = Spring.StiffnessMediumLow
+                )
             )
+        ) {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(26.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f)),
+                shadowElevation = 12.dp,
+                modifier = Modifier.width(240.dp).padding(6.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(8.dp),
+                    content = content
+                )
+            }
         }
     }
 }
@@ -1295,7 +1378,14 @@ private fun MenuCard(width: Int, onDismiss: () -> Unit, content: @Composable Col
     ) {
         AnimatedVisibility(
             visibleState = visible,
-            enter = fadeIn() + scaleIn(initialScale = 0.85f, transformOrigin = TransformOrigin(0f, 1f))
+            enter = fadeIn(animationSpec = tween(180)) + scaleIn(
+                initialScale = 0.82f,
+                transformOrigin = TransformOrigin(0f, 1f),
+                animationSpec = spring(
+                    dampingRatio = 0.85f,
+                    stiffness = Spring.StiffnessMediumLow
+                )
+            )
         ) {
             Surface(
                 color = MaterialTheme.colorScheme.surface,
