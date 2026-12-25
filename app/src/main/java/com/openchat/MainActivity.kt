@@ -652,45 +652,20 @@ fun OpenChatScreen(onSettings: () -> Unit) {
                         }
                     }
                     // Boton circular para bajar hasta el final de un vistazo.
-                    AnimatedVisibility(
+                    ScrollToBottomButton(
                         visible = listState.canScrollForward && visibleMessages.isNotEmpty(),
-                        enter = fadeIn(animationSpec = tween(180)) + scaleIn(
-                            initialScale = 0.8f,
-                            animationSpec = spring(
-                                dampingRatio = 0.85f,
-                                stiffness = Spring.StiffnessMediumLow
-                            )
-                        ),
-                        exit = fadeOut(animationSpec = tween(140)) + scaleOut(
-                            targetScale = 0.8f,
-                            animationSpec = tween(140)
-                        ),
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
-                            .padding(bottom = 12.dp)
-                    ) {
-                        Surface(
-                            onClick = {
-                                stickToBottom = true
-                                scope.launch {
-                                    runCatching {
-                                        listState.animateScrollToItem(visibleMessages.lastIndex)
-                                    }
+                            .padding(bottom = 12.dp),
+                        onClick = {
+                            stickToBottom = true
+                            scope.launch {
+                                runCatching {
+                                    listState.animateScrollToItem(visibleMessages.lastIndex)
                                 }
-                            },
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.surface,
-                            shadowElevation = 6.dp,
-                            modifier = Modifier.size(48.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    Icons.Filled.ArrowDownward,
-                                    contentDescription = "Bajar al final del chat"
-                                )
                             }
                         }
-                    }
+                    )
                 }
             }
         }
@@ -1255,6 +1230,41 @@ private fun MessageActionPopup(
                 Column(
                     modifier = Modifier.padding(8.dp),
                     content = content
+                )
+            }
+        }
+    }
+}
+
+/** Boton circular para bajar al final del chat; aparece solo cuando hay mas contenido debajo. */
+@Composable
+private fun ScrollToBottomButton(visible: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(animationSpec = tween(180)) + scaleIn(
+            initialScale = 0.8f,
+            animationSpec = spring(
+                dampingRatio = 0.85f,
+                stiffness = Spring.StiffnessMediumLow
+            )
+        ),
+        exit = fadeOut(animationSpec = tween(140)) + scaleOut(
+            targetScale = 0.8f,
+            animationSpec = tween(140)
+        ),
+        modifier = modifier
+    ) {
+        Surface(
+            onClick = onClick,
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surface,
+            shadowElevation = 6.dp,
+            modifier = Modifier.size(48.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    Icons.Filled.ArrowDownward,
+                    contentDescription = "Bajar al final del chat"
                 )
             }
         }
