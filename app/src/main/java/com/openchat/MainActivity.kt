@@ -20,8 +20,8 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.filled.ArrowUpward
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowDown
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.SelectAll
@@ -831,8 +831,8 @@ private fun CodeBox(code: String, language: String?, highlights: Highlights.Buil
                 modifier = Modifier.align(Alignment.CenterHorizontally)
             ) {
                 Icon(
-                    if (expanded) Icons.AutoMirrored.Filled.KeyboardArrowUp
-                    else Icons.AutoMirrored.Filled.KeyboardArrowDown,
+                    if (expanded) Icons.Filled.KeyboardArrowUp
+                    else Icons.Filled.KeyboardArrowDown,
                     contentDescription = null,
                     modifier = Modifier.size(16.dp)
                 )
@@ -1005,8 +1005,8 @@ private fun MessageBubble(
                     )
                     Spacer(Modifier.width(5.dp))
                     Icon(
-                        if (thinkingExpanded) Icons.AutoMirrored.Filled.KeyboardArrowUp
-                        else Icons.AutoMirrored.Filled.KeyboardArrowDown,
+                        if (thinkingExpanded) Icons.Filled.KeyboardArrowUp
+                        else Icons.Filled.KeyboardArrowDown,
                         contentDescription = null,
                         modifier = Modifier.size(14.dp),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
