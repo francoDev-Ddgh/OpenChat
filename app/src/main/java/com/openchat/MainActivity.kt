@@ -316,7 +316,8 @@ fun OpenChatScreen(onSettings: () -> Unit) {
      */
     fun launchRequest(
         chatId: Long, choice: ModelChoice, provider: Custom,
-        replaceAssistantId: Long? = null, safetyOff: Boolean = false
+        replaceAssistantId: Long? = null, safetyOff: Boolean = false,
+        effort: String = "Medio"
     ) {
         sending = true
         scope.launch {
@@ -354,7 +355,7 @@ fun OpenChatScreen(onSettings: () -> Unit) {
                 }
             }
             try {
-                streamChatCompletion(provider, choice.model.id, history, safetyOff).collect { chunk ->
+                streamChatCompletion(provider, choice.model.id, history, safetyOff, effort).collect { chunk ->
                     when (chunk) {
                         is StreamChunk.Thinking -> {
                             thinkingBuilder.append(chunk.text)
@@ -435,7 +436,8 @@ fun OpenChatScreen(onSettings: () -> Unit) {
             refreshChats()
             launchRequest(
                 chatId, choice, provider,
-                safetyOff = safety == "OFF" && isGoogleProvider(provider)
+                safetyOff = safety == "OFF" && isGoogleProvider(provider),
+            effort = effort
             )
         }
     }
@@ -462,7 +464,8 @@ fun OpenChatScreen(onSettings: () -> Unit) {
         refreshChats()
         launchRequest(
             chatId, choice, provider,
-            safetyOff = safety == "OFF" && isGoogleProvider(provider)
+            safetyOff = safety == "OFF" && isGoogleProvider(provider),
+            effort = effort
         )
     }
 
@@ -477,7 +480,8 @@ fun OpenChatScreen(onSettings: () -> Unit) {
         launchRequest(
             chatId, choice, provider,
             replaceAssistantId = lastReal.id,
-            safetyOff = safety == "OFF" && isGoogleProvider(provider)
+            safetyOff = safety == "OFF" && isGoogleProvider(provider),
+            effort = effort
         )
     }
 
@@ -1654,7 +1658,7 @@ private fun InputBar(
                         .background(MaterialTheme.colorScheme.background, CircleShape)
                         .padding(4.dp)
                 ) {
-                    listOf("Bajo", "Medio", "Alto").forEach { option ->
+                    listOf("OFF", "Bajo", "Medio", "Alto").forEach { option ->
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier

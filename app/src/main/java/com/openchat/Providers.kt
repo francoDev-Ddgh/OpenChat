@@ -328,6 +328,37 @@ private fun openChatConnection(p: Custom, url: URL): HttpURLConnection {
  * texto final visible de cada turno (nunca el pensamiento del modelo),
  * así el contexto reenviado no gasta tokens de razonamiento.
  */
+/** Bajo/Medio/Alto del selector -> valor de esfuerzo de las APIs. */
+private fun effortValue(effort: String): String = when (effort) {
+    "Bajo" -> "low"
+    "Alto" -> "high"
+    else -> "medium"
+}
+
+private fun isDeepSeek(p: Custom, modelId: String): Boolean =
+    (p.baseUrl + " " + p.name + " " + modelId).lowercase().contains("deepseek")
+
+private fun isQwen(p: Custom, modelId: String): Boolean {
+    val haystack = (p.baseUrl + " " + p.name + " " + modelId).lowercase()
+    return haystack.contains("qwen") || haystack.contains("dashscope") || haystack.contains("qwq")
+}
+
+/** Solo se envian parametros de razonamiento a modelos que los admiten. */
+private fun isReasoningModel(modelId: String): Boolean {
+    val m = modelId.lowercase()
+    return listOf(
+        "deepseek", "qwen", "qwq", "gpt-5", "gpt-6", "o1-", "o3-", "o4-",
+        "gemini", "grok", "reasoner", "thinking", "glm-", "kimi"
+    ).any { m.contains(it) }
+}
+
+private fun isAdaptiveClaude(modelId: String): Boolean {
+    val m = modelId.lowercase()
+    return m.contains("claude") && listOf(
+        "opus-5", "sonnet-5", "haiku-5", "opus-4-6", "opus-4-7", "opus-4-8", "sonnet-4-6"
+    ).any { m.contains(it) }
+}
+
 /** Google/Gemini/Gemma: por URL del endpoint o por el nombre del proveedor. */
 internal fun isGoogleProvider(p: Custom): Boolean {
     val haystack = (p.baseUrl + " " + p.name).lowercase()
@@ -337,7 +368,7 @@ internal fun isGoogleProvider(p: Custom): Boolean {
 
 private fun buildChatBody(
     p: Custom, modelId: String, history: List<ChatPayloadMessage>, stream: Boolean,
-    safetyOff: Boolean = false
+    safetyOff: Boolean = false, effort: String = "Medio"
 ): JSONObject {
     val body = JSONObject().put("model", modelId.trim())
     if (stream) body.put("stream", true)
@@ -400,10 +431,61 @@ private fun buildChatBody(
             })
         }
     }
-    // En streaming pedimos ver el pensamiento cuando el proveedor lo trae
-    // apagado por defecto (resumen en Responses; thought summaries en Gemini).
-    if (stream && p.kind == ApiKind.Responses) {
-        body.put("reasoning", JSONObject().put("summary", "auto"))
+    // Razonamiento segun el selector (OFF/Bajo/Medio/Alto), solo donde el
+    // proveedor/modelo lo admite. En streaming ademas pedimos ver el
+    // pensamiento cuando viene apagado por defecto (resumen en Responses;
+    // thought summaries en Gemini, mas abajo).
+    val mappedEffort = effortValue(effort)
+    if (p.kind == ApiKind.Responses) {
+        val reasoning = JSONObject()
+        if (effort == "OFF") {
+            val m = modelId.lowercase()
+            if (m.contains("gpt-5") || m.contains("gpt-6")) reasoning.put("effort", "none")
+        } else {
+            reasoning.put("effort", mappedEffort)
+            if (stream) reasoning.put("summary", "auto")
+        }
+        if (reasoning.length() > 0) body.put("reasoning", reasoning)
+    }
+    if (p.kind == ApiKind.Anthropic && effort != "OFF" && isAdaptiveClaude(modelId)) {
+        body.put("thinking", JSONObject().put("type", "adaptive"))
+        body.put("output_config", JSONObject().put("effort", mappedEffort))
+    }
+    if (p.kind == ApiKind.OpenAi) {
+        val m = modelId.lowercase()
+        when {
+            isDeepSeek(p, modelId) -> {
+                // DeepSeek: thinking enabled/disabled + reasoning_effort.
+                body.put("thinking", JSONObject().put(
+                    "type", if (effort == "OFF") "disabled" else "enabled"
+                ))
+                if (effort != "OFF") body.put("reasoning_effort", mappedEffort)
+            }
+            isQwen(p, modelId) -> {
+                // Qwen (DashScope compatible): enable_thinking on/off.
+                body.put("enable_thinking", effort != "OFF")
+                if (effort != "OFF") body.put("reasoning_effort", mappedEffort)
+            }
+            isGoogleProvider(p) -> {
+                if (effort == "OFF") {
+                    // Apagado total solo en 2.5/Helium; en Gemini 3/4 no existe.
+                    if (m.contains("helium") || m.contains("2.5")) {
+                        body.put("reasoning_effort", "minimal")
+                    }
+                } else {
+                    body.put("reasoning_effort", mappedEffort)
+                }
+            }
+            isReasoningModel(modelId) -> {
+                if (effort == "OFF") {
+                    if (m.contains("gpt-5") || m.contains("gpt-6")) {
+                        body.put("reasoning_effort", "none")
+                    }
+                } else {
+                    body.put("reasoning_effort", mappedEffort)
+                }
+            }
+        }
     }
     if (p.kind == ApiKind.OpenAi && isGoogleProvider(p)) {
         val google = JSONObject()
@@ -435,13 +517,15 @@ private fun buildChatBody(
 /**
  * Llamada real de chat contra el proveedor. Sin streaming: devuelve el texto
  * completo de la respuesta o lanza una excepción con el detalle del error.
- * El selector de razonamiento es solo visual por ahora: no se envía parámetro alguno.
+ * El nivel de razonamiento del selector se aplica en buildChatBody.
  */
-internal fun chatCompletion(p: Custom, modelId: String, history: List<ChatPayloadMessage>): String {
+internal fun chatCompletion(
+    p: Custom, modelId: String, history: List<ChatPayloadMessage>, effort: String = "Medio"
+): String {
     val url = URL(p.baseUrl.trim().trimEnd('/') + p.path.trim())
     val connection = openChatConnection(p, url)
     try {
-        val body = buildChatBody(p, modelId, history, stream = false)
+        val body = buildChatBody(p, modelId, history, stream = false, effort = effort)
         connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
 
         val code = connection.responseCode
@@ -591,13 +675,16 @@ private fun parseStreamChunks(kind: ApiKind, data: String): List<StreamChunk> {
  * reconstruye en el llamador y es lo único que entra luego en el historial.
  */
 internal fun streamChatCompletion(
-    p: Custom, modelId: String, history: List<ChatPayloadMessage>, safetyOff: Boolean = false
+    p: Custom, modelId: String, history: List<ChatPayloadMessage>,
+    safetyOff: Boolean = false, effort: String = "Medio"
 ): Flow<StreamChunk> = callbackFlow {
     val url = URL(p.baseUrl.trim().trimEnd('/') + p.path.trim())
     val connection = openChatConnection(p, url)
     launch(Dispatchers.IO) {
         try {
-            val body = buildChatBody(p, modelId, history, stream = true, safetyOff = safetyOff)
+            val body = buildChatBody(
+                p, modelId, history, stream = true, safetyOff = safetyOff, effort = effort
+            )
             connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val code = connection.responseCode
             if (code !in 200..299) {
